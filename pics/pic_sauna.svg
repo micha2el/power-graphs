@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 300 300" role="img" aria-label="Sauna mit schraegem Dach, zwei schmalen Baenken, Fenster und Saunaofen">
+<circle cx="150" cy="150" r="145" fill="#B4CD32"/>
+<g fill="#FFFFFF" stroke="#FFFFFF" stroke-linejoin="round" stroke-linecap="round">
+<!-- sloped roof -->
+<path d="M55 83 L239 64" fill="none" stroke-width="18"/>
+<!-- roof inner rail -->
+<path d="M62 94 L232 77" fill="none" stroke-width="6"/>
+<!-- walls and floor -->
+<path d="M60 88 V225 Q60 231 67 231 H234 Q241 231 241 224 V69" fill="none" stroke-width="10"/>
+<!-- wall boards -->
+<path d="M75 99 V149 M98 96 V149 M121 94 V149 M140 92 V185 M176 88 V219 M226 82 V119" fill="none" stroke-width="4"/>
+<!-- top bench, narrowed -->
+<rect x="69" y="154" width="64" height="11" rx="5" stroke="none"/>
+<rect x="71" y="169" width="59" height="8" rx="4" stroke="none"/>
+<path d="M75 177 V185 M124 177 V185" fill="none" stroke-width="5"/>
+<!-- lower bench, narrowed -->
+<rect x="69" y="189" width="88" height="11" rx="5" stroke="none"/>
+<rect x="71" y="204" width="82" height="8" rx="4" stroke="none"/>
+<path d="M75 212 V221 M148 212 V221" fill="none" stroke-width="5"/>
+<!-- window between benches and stove -->
+<rect x="146" y="111" width="23" height="40" rx="1" fill="none" stroke-width="5"/>
+<path d="M152 126 L162 116 M152 136 L162 126" fill="none" stroke-width="2.8"/>
+<!-- stove -->
+<rect x="184" y="177" width="43" height="38" rx="4" stroke="none"/>
+<path d="M190 216 V221 M220 216 V221" fill="none" stroke-width="5"/>
+<!-- rocks -->
+<path d="M187 174 Q188 163 197 166 Q202 168 203 174 Z M201 174 Q201 162 211 161 Q220 162 221 174 Z M215 174 Q219 164 225 167 Q230 169 230 174 Z" stroke="none"/>
+<!-- three rising steam plumes -->
+<path d="M193 156 C180 146 201 136 190 125 M207 155 C192 142 220 130 205 114 M222 159 C211 148 231 140 220 130" fill="none" stroke-width="5"/>
+</g></svg>

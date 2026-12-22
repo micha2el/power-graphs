@@ -1,0 +1,447 @@
+/* =====================================================================
+ *  WETTERSTATION – DASHBOARD  (wetter.css)
+ *
+ *  Aufbau
+ *    1. Farben        Variablen für Hell/Dunkel (Dunkel = Vorlage)
+ *    2. Grundlagen    Reset, Seite, Bühne
+ *    3. Raster        Zeilen, Spalten, Trennlinien, Kachel-Hintergründe
+ *    4. Bausteine     Überschriften, Zahlen, Einheiten, Hinweistexte
+ *    5. Grafiken      Kompass, Symbole, Mondphase, Wetterszene
+ *    6. Kacheln       Sonderfälle einzelner Kacheln (Wind-Umschalter, Batterie)
+ *    7. Statusleiste  Verbindungspunkt, Link zum Smart Home, Design-Schalter
+ *    8. Mobil         Hochformat-Telefone und schmale Fenster / Querformat-Telefone
+ *    9. Diagramme     Seite wetter.php?ansicht=charts (Chart.js)
+ *
+ *  Größen: Alles innerhalb der Bühne ist ein Vielfaches des Grundmaßes --u.
+ *  Am Desktop ist --u = 1 % der Bühnenbreite, dadurch skaliert das Dashboard in jeder
+ *  Fenstergröße gleich. In der Mobilansicht wird --u je Kachel neu gesetzt (Abschnitt 8),
+ *  so skaliert jede Kachel für sich, ohne dass Desktop-Werte geändert werden müssen.
+ * ===================================================================== */
+
+/* ---------------------------------------------------------------------
+ *  1. FARBEN
+ *  Hell ist der Standard. Dunkel gilt, wenn das System dunkel ist (und
+ *  nichts anderes gewählt wurde) oder per data-theme="dark" erzwungen wird.
+ * ------------------------------------------------------------------- */
+:root{
+  /* Seitenhintergrund und Trennlinien */
+  --page:#e8ecf2; --line:#5c6b8f;
+  /* Kachel-Hintergründe */
+  --bg-temp:#fff3cf; --bg-wind:#e1e6ff; --bg-gust:#f6f2e2; --bg-hum:#d8dfff; --bg-dew:#eef0f6; --bg-avg:#dfe4ff;
+  --bg-rain:#dcefff; --bg-scene:#cfe3f5; --bg-press:#d6edff; --bg-date:#eaf2d2; --bg-time:#d0f0e6; --bg-uv:#dfe3ff; --bg-in:#dcf2e4;
+  /* Textfarben der Werte */
+  --c-warm:#8a5800; --c-white:#16203a; --c-cyan:#00689a; --c-teal:#00776a; --c-date:#486f0e; --c-mint:#1b6a44;
+  --c-lbl:#1b2542; --c-warn:#a15c00; --c-bad:#c62828;
+  /* Kompass */
+  --compass-in:#ffffff;
+  /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
+  --sky-n-t:#33407a; --sky-n-b:#7088c8; --sky-d-t:#69b4ee; --sky-d-b:#dff1ff;
+  --cloud:#ffffff; --snow:#ffffff; --grass:#4fae5b; --rainc:#3c78c8;
+  /* Mondphase */
+  --moon-dark:#c9d0e8; --moon-lit:#f2b600;
+  /* Statusleiste */
+  --bar:#3f4a68;
+  /* Diagramme (Seite wetter.php?ansicht=charts) */
+  --ch-temp:#d9480f; --ch-hum:#1971c2; --ch-uv:#7048e8; --ch-wind:#0c8599; --ch-sun:#e67700;
+  --ch-press:#364fc7; --ch-rain:#1c7ed6; --ch-batt:#2f9e44;
+  --ch-text:#1b2542; --ch-grid:rgba(27,37,66,.13); --ch-card:#ffffff;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  /* Seitenhintergrund und Trennlinien */
+  --page:#000000; --line:#e4e8ff;
+  /* Kachel-Hintergründe */
+  --bg-temp:#0d0c06; --bg-wind:#101238; --bg-gust:#080808; --bg-hum:#14174d; --bg-dew:#0a0a10; --bg-avg:#10133c;
+  --bg-rain:#090d28; --bg-scene:#05061a; --bg-press:#0a1033; --bg-date:#12150a; --bg-time:#06231f; --bg-uv:#0d1034; --bg-in:#0a110d;
+  /* Textfarben der Werte */
+  --c-warm:#f2efbd; --c-white:#ffffff; --c-cyan:#5fdcff; --c-teal:#33f0c2; --c-date:#d9f7b4; --c-mint:#d4f7e6;
+  --c-lbl:#f3f4ff; --c-warn:#ffd166; --c-bad:#ff6b6b;
+  /* Kompass */
+  --compass-in:#02040a;
+  /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
+  --sky-n-t:#04051a; --sky-n-b:#0f1446; --sky-d-t:#1b4f8f; --sky-d-b:#5aa6e0;
+  --cloud:#8d94c4; --snow:#f4f7ff; --grass:#2f7a3a; --rainc:#8fb8ff;
+  /* Mondphase */
+  --moon-dark:#14162c; --moon-lit:#ffd23f;
+  /* Statusleiste */
+  --bar:#aab3d2;
+  /* Diagramme (Seite wetter.php?ansicht=charts) */
+  --ch-temp:#ff9f5a; --ch-hum:#5cc8ff; --ch-uv:#b197fc; --ch-wind:#3ee0c0; --ch-sun:#ffd23f;
+  --ch-press:#91a7ff; --ch-rain:#4dabf7; --ch-batt:#69db7c;
+  --ch-text:#dfe4ff; --ch-grid:rgba(228,232,255,.14); --ch-card:#101238;
+}}
+:root[data-theme="dark"]{
+  /* Seitenhintergrund und Trennlinien */
+  --page:#000000; --line:#e4e8ff;
+  /* Kachel-Hintergründe */
+  --bg-temp:#0d0c06; --bg-wind:#101238; --bg-gust:#080808; --bg-hum:#14174d; --bg-dew:#0a0a10; --bg-avg:#10133c;
+  --bg-rain:#090d28; --bg-scene:#05061a; --bg-press:#0a1033; --bg-date:#12150a; --bg-time:#06231f; --bg-uv:#0d1034; --bg-in:#0a110d;
+  /* Textfarben der Werte */
+  --c-warm:#f2efbd; --c-white:#ffffff; --c-cyan:#5fdcff; --c-teal:#33f0c2; --c-date:#d9f7b4; --c-mint:#d4f7e6;
+  --c-lbl:#f3f4ff; --c-warn:#ffd166; --c-bad:#ff6b6b;
+  /* Kompass */
+  --compass-in:#02040a;
+  /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
+  --sky-n-t:#04051a; --sky-n-b:#0f1446; --sky-d-t:#1b4f8f; --sky-d-b:#5aa6e0;
+  --cloud:#8d94c4; --snow:#f4f7ff; --grass:#2f7a3a; --rainc:#8fb8ff;
+  /* Mondphase */
+  --moon-dark:#14162c; --moon-lit:#ffd23f;
+  /* Statusleiste */
+  --bar:#aab3d2;
+  /* Diagramme (Seite wetter.php?ansicht=charts) */
+  --ch-temp:#ff9f5a; --ch-hum:#5cc8ff; --ch-uv:#b197fc; --ch-wind:#3ee0c0; --ch-sun:#ffd23f;
+  --ch-press:#91a7ff; --ch-rain:#4dabf7; --ch-batt:#69db7c;
+  --ch-text:#dfe4ff; --ch-grid:rgba(228,232,255,.14); --ch-card:#101238;
+}
+:root[data-theme="light"]{
+  /* Seitenhintergrund und Trennlinien */
+  --page:#e8ecf2; --line:#5c6b8f;
+  /* Kachel-Hintergründe */
+  --bg-temp:#fff3cf; --bg-wind:#e1e6ff; --bg-gust:#f6f2e2; --bg-hum:#d8dfff; --bg-dew:#eef0f6; --bg-avg:#dfe4ff;
+  --bg-rain:#dcefff; --bg-scene:#cfe3f5; --bg-press:#d6edff; --bg-date:#eaf2d2; --bg-time:#d0f0e6; --bg-uv:#dfe3ff; --bg-in:#dcf2e4;
+  /* Textfarben der Werte */
+  --c-warm:#8a5800; --c-white:#16203a; --c-cyan:#00689a; --c-teal:#00776a; --c-date:#486f0e; --c-mint:#1b6a44;
+  --c-lbl:#1b2542; --c-warn:#a15c00; --c-bad:#c62828;
+  /* Kompass */
+  --compass-in:#ffffff;
+  /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
+  --sky-n-t:#33407a; --sky-n-b:#7088c8; --sky-d-t:#69b4ee; --sky-d-b:#dff1ff;
+  --cloud:#ffffff; --snow:#ffffff; --grass:#4fae5b; --rainc:#3c78c8;
+  /* Mondphase */
+  --moon-dark:#c9d0e8; --moon-lit:#f2b600;
+  /* Statusleiste */
+  --bar:#3f4a68;
+  /* Diagramme (Seite wetter.php?ansicht=charts) */
+  --ch-temp:#d9480f; --ch-hum:#1971c2; --ch-uv:#7048e8; --ch-wind:#0c8599; --ch-sun:#e67700;
+  --ch-press:#364fc7; --ch-rain:#1c7ed6; --ch-batt:#2f9e44;
+  --ch-text:#1b2542; --ch-grid:rgba(27,37,66,.13); --ch-card:#ffffff;
+}
+
+/* ---------------------------------------------------------------------
+ *  2. GRUNDLAGEN
+ * ------------------------------------------------------------------- */
+*{box-sizing:border-box;margin:0;padding:0}
+html{height:100%;background:var(--page)}
+body{
+  min-height:100%;background:var(--page);color:var(--c-lbl);
+  font-family:"Segoe UI","Helvetica Neue",Arial,system-ui,sans-serif;
+  display:grid;place-items:center;
+  /* Abstand zu Notch / Home-Indikator auf Mobilgeräten */
+  padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
+}
+.app{width:100%;display:flex;flex-direction:column;align-items:center;gap:.7rem;padding:.6rem}
+
+/* Bühne: feste Proportion (1965 x 1435), passt in Breite und Höhe des Fensters.
+   container-type macht die Einheit "cqw" für alle Kinder verfügbar. */
+.stage{
+  container-type:inline-size;
+  --u:1cqw;   /* Grundmaß: 1 % der Bühnenbreite. Alle Größen sind Vielfache von --u (siehe Abschnitt 8). */
+  width:min(100%, calc((100dvh - 4.2rem) * 1.369));
+  aspect-ratio:1965 / 1435;
+  display:flex;flex-direction:column;
+  background:var(--page);overflow:hidden;transition:filter .4s;
+}
+/* Bei Verbindungsfehler oder veralteten Daten werden die Zahlen abgedunkelt */
+.stage.stale .num{opacity:.45}
+
+/* ---------------------------------------------------------------------
+ *  3. RASTER
+ *  Vier Zeilen, alle mit denselben drei Spaltenbreiten (dadurch laufen die
+ *  senkrechten Linien durchgehend). Die Zahlen bei flex sind die Zeilenhöhen.
+ * ------------------------------------------------------------------- */
+.row{display:grid;min-height:0;grid-template-columns:647fr 670fr 648fr}
+.r1{flex:380}
+.r2{flex:285;border-top:calc(.12 * var(--u)) solid var(--line)}
+.r3{flex:280;border-top:calc(.12 * var(--u)) solid var(--line)}
+.r4{flex:490;border-top:calc(.12 * var(--u)) solid var(--line)}
+
+/* Spalten der vierten Zeile bestehen aus übereinander liegenden Kacheln */
+.col{display:grid;min-height:0}
+.col-dt{grid-template-rows:54fr 46fr}      /* Datum | Zeit */
+.col-uv{grid-template-rows:54fr 46fr}      /* UV/Mond | Sonnenlicht (gleiche Linie wie links) */
+.col-in{grid-template-rows:40fr 30fr 30fr} /* Aktualisierung | Batterie | Verbindung */
+
+/* Trennlinien zwischen allen Feldern */
+.row > :not(:last-child){border-right:calc(.12 * var(--u)) solid var(--line)}
+.col > .p + .p{border-top:calc(.12 * var(--u)) solid var(--line)}
+/* Kacheln mit zwei Werten nebeneinander erhalten eine Linie in der Mitte */
+.split::after{content:"";position:absolute;left:50%;top:0;bottom:0;border-left:calc(.12 * var(--u)) solid var(--line)}
+
+/* Kachel: Bezugsrahmen für alle absolut positionierten Inhalte */
+.p{position:relative;min-width:0;min-height:0;overflow:hidden}
+.p-temp{background:var(--bg-temp)}   .p-wind{background:var(--bg-wind)}   .p-gust{background:var(--bg-gust)}
+.p-hum{background:var(--bg-hum)}     .p-dew{background:var(--bg-dew)}     .p-avg{background:var(--bg-avg)}
+.p-rain{background:var(--bg-rain)}   .p-scene{background:var(--bg-scene)} .p-press{background:var(--bg-press)}
+.p-date{background:var(--bg-date)}   .p-time{background:var(--bg-time)}
+.p-uv,.p-sun{background:var(--bg-uv)}
+.p-in,.p-indew,.p-conn{background:var(--bg-in)}
+
+/* ---------------------------------------------------------------------
+ *  4. BAUSTEINE
+ * ------------------------------------------------------------------- */
+
+/* Überschrift: überall gleiche Größe und gleicher Abstand nach oben.
+   .l = linksbündig (linke Spalte), .m = mittig, .r = rechtsbündig (rechte Spalte),
+   .m1/.m2 = mittig in der linken bzw. rechten Kachelhälfte */
+.hd{position:absolute;top:calc(1.1 * var(--u));font-size:calc(2 * var(--u));font-weight:800;line-height:1;white-space:nowrap;color:var(--c-lbl)}
+.hd.l{left:calc(1.3 * var(--u))}
+.hd.r{right:calc(1.3 * var(--u))}
+.hd.m{left:0;right:0;text-align:center}
+.hd.m1{left:0;width:50%;text-align:center}
+.hd.m2{left:50%;width:50%;text-align:center}
+
+/* Zahl in 7-Segment-Optik. Position und Höhe kommen aus der PHP-Datei über die
+   Variablen --l / --r / --t / --b (Abstände) und --h (Höhe); das SVG wird von
+   wetter.js eingesetzt. .mid zentriert den Wert zwischen --l und --r. */
+.num{
+  position:absolute;display:flex;justify-content:flex-end;
+  left:var(--l,auto);right:var(--r,auto);top:var(--t,auto);bottom:var(--b,auto);height:var(--h,60%);
+}
+.num.mid{justify-content:center}
+.num svg{display:block;height:100%;width:auto;fill:currentColor;overflow:visible}
+.num[role="img"]{transition:opacity .3s}
+
+/* Einheit als normaler Text neben einer Zahl (%, mm, hPa, W/m², V) */
+.unit{position:absolute;line-height:1;white-space:nowrap;font-size:var(--s,calc(2 * var(--u)));font-weight:700;color:var(--c-lbl)}
+
+/* Wochentag in der Datumskachel (auf Höhe der Überschrift, rechts) */
+.wday{position:absolute;right:calc(1.3 * var(--u));top:calc(.9 * var(--u));font-size:calc(2.4 * var(--u));font-weight:700;line-height:1;white-space:nowrap}
+
+/* Statuswort und kleiner Hinweistext (Kacheln "Verbindung" und "Letzte Aktualisierung") */
+.state{position:absolute;line-height:1;white-space:nowrap;font-weight:800;font-size:var(--s,calc(3 * var(--u)));letter-spacing:.02em}
+.note{
+  position:absolute;font-size:var(--s,calc(1.5 * var(--u)));font-weight:600;line-height:1.25;color:var(--c-lbl);opacity:.85;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+
+/* Farbklassen für Zahlen, Einheiten und Statuswörter */
+.c-warm{color:var(--c-warm)} .c-white{color:var(--c-white)} .c-cyan{color:var(--c-cyan)} .c-teal{color:var(--c-teal)}
+.c-date{color:var(--c-date)} .c-mint{color:var(--c-mint)}   .c-lbl{color:var(--c-lbl)}
+.c-warn{color:var(--c-warn)} .c-bad{color:var(--c-bad)}
+
+/* ---------------------------------------------------------------------
+ *  5. GRAFIKEN
+ * ------------------------------------------------------------------- */
+
+/* Kompass (Aufbau im SVG in wetter.php, Pfeil und Punkte setzt wetter.js) */
+.compass{position:absolute;left:0;right:0;top:13%;width:100%;height:87%}
+.compass .ring{fill:none;stroke:var(--c-lbl);stroke-width:5}
+.compass .disc{fill:var(--compass-in)}
+.compass #ticks circle{fill:var(--c-lbl)}
+.compass text{fill:var(--c-lbl);font-weight:800;text-anchor:middle;dominant-baseline:central}
+/* Himmelsrichtungen auf dem Ring: der Hintergrund-Strich schneidet den Ring aus */
+.compass .cardinal{font-size:38px;paint-order:stroke;stroke:var(--bg-wind);stroke-width:18px;stroke-linejoin:round}
+.compass .sub{font-size:22px}
+.compass .arrow{fill:var(--c-teal)}
+
+/* Wind-Symbole (Böen, Windgeschwindigkeit): gleiche Größe und gleicher Randabstand */
+.ico{position:absolute;height:auto;aspect-ratio:1;overflow:visible}
+.p-gust .ico,.p-avg .ico{left:calc(1.3 * var(--u));top:calc(4.6 * var(--u));width:calc(7 * var(--u))}
+.fillw{fill:var(--c-lbl)}
+.strokew{stroke:var(--c-lbl);stroke-width:7;stroke-linecap:round}
+
+/* Mondphase: dunkle Scheibe, darüber der beleuchtete Teil */
+.moon{position:absolute;height:auto;aspect-ratio:1}
+.moon-dark{fill:var(--moon-dark)}
+.moon-lit{fill:var(--moon-lit)}
+
+/* Wetterszene. data-day / data-rain / data-cloud / data-snow setzt wetter.js,
+   hier werden dadurch Gruppen ein- bzw. ausgeblendet und Farben gewählt. */
+#scene{position:absolute;inset:0;width:100%;height:100%;display:block;
+  --sky-t:var(--sky-n-t);--sky-b:var(--sky-n-b)}                      /* Standard: Nacht */
+#scene[data-day="1"]{--sky-t:var(--sky-d-t);--sky-b:var(--sky-d-b)}   /* Tag */
+#scene [data-g="day"],#scene [data-g="rain"]{display:none}
+#scene[data-day="1"] [data-g="day"]{display:inline}                    /* Sonne */
+#scene[data-day="1"] [data-g="night"]{display:none}                    /* Mond + Sterne */
+#scene[data-rain="1"] [data-g="rain"]{display:inline}                  /* Regenstriche */
+#scene .stars circle{fill:#fff;opacity:.85}
+#scene .moonball{fill:#fbf3ff}
+#scene .crater{fill:#d9cfe6;opacity:.7}
+#scene .sunball{fill:#ffd23f}
+#scene .rays line{stroke:#ffd23f;stroke-width:6;stroke-linecap:round}
+#scene .clouds path{fill:var(--cloud);opacity:.22}                     /* Wolken angedeutet */
+#scene[data-cloud="1"] .clouds path{opacity:.7}                        /* Wolken deutlich */
+#scene .rain line{stroke:var(--rainc);stroke-width:2.5;stroke-linecap:round;opacity:.8}
+#scene .ground{fill:var(--grass)}
+#scene[data-snow="1"] .ground{fill:var(--snow)}                        /* Schnee bei <= 0 °C */
+#scene .stem{fill:none;stroke:#4c9a46;stroke-width:6;stroke-linecap:round}
+#scene .leaf{fill:#5aae52}
+#scene .petal{fill:#ffd23f}
+#scene .seed{fill:#6b3f12}
+#scene[data-day="0"] .plant{opacity:.8}
+
+/* ---------------------------------------------------------------------
+ *  6. KACHELN MIT SONDERVERHALTEN
+ * ------------------------------------------------------------------- */
+
+/* Batterie: Prozentwert und Einheit nebeneinander, Unterkanten bündig */
+.vrow{position:absolute;display:flex;align-items:flex-end;gap:calc(.7 * var(--u))}
+.vrow .num{position:static;height:100%}
+.vrow .unit{position:static}
+
+/* Böen und Windgeschwindigkeit (m/s <-> km/h) sowie Sonnenlicht (W/m² <-> lux) sind anklickbar.
+   Die gepunktete Unterstreichung der Einheit zeigt, dass sie umschaltbar ist. */
+.wind-toggle,.sun-toggle{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;transition:filter .15s}
+.wind-toggle:hover,.sun-toggle:hover{filter:brightness(1.15)}
+.wind-toggle:focus-visible,.sun-toggle:focus-visible{outline:calc(.25 * var(--u)) solid var(--c-teal);outline-offset:calc(-.5 * var(--u))}
+.sun-toggle [data-sun-unit]{text-decoration:underline dotted;text-underline-offset:calc(.3 * var(--u))}
+
+/* Kachel "Verbindung" ist der Umschalter Außen <-> Innen: wirkt wie eine Schaltfläche.
+   Das Symbol (.swap) links zeigt, dass die Kachel gedrückt werden kann. */
+.view-toggle{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;transition:filter .15s}
+.view-toggle:hover{filter:brightness(1.2)}
+.view-toggle:focus-visible{outline:calc(.25 * var(--u)) solid var(--c-teal);outline-offset:calc(-.5 * var(--u))}
+.swap{
+  position:absolute;left:calc(1.3 * var(--u));top:42%;width:calc(4.4 * var(--u));height:calc(3.4 * var(--u));display:grid;place-items:center;
+  color:var(--c-mint);border:calc(.18 * var(--u)) solid currentColor;border-radius:calc(.9 * var(--u));
+}
+.swap svg{width:calc(2.4 * var(--u));height:calc(2.4 * var(--u));fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.view-toggle:hover .swap{background:color-mix(in srgb, currentColor 18%, transparent)}
+
+/* ---------------------------------------------------------------------
+ *  7. STATUSLEISTE (unter dem Dashboard)
+ * ------------------------------------------------------------------- */
+.bar{display:flex;flex-wrap:wrap;gap:.4rem 1rem;align-items:center;justify-content:center;
+  font-size:.85rem;color:var(--bar);min-height:1.9rem}
+#status{display:flex;flex-wrap:wrap;gap:.2rem 1rem}
+#status b{font-weight:700}
+
+/* Verbindungspunkt: grau = wartet, grün = ok, gelb = veraltet/teilweise, rot = Fehler */
+.dot{width:.65rem;height:.65rem;border-radius:50%;background:#888}
+.dot.ok{background:#2fd67b}.dot.err{background:#ff5a5f}.dot.stale{background:#f2b632}
+
+/* Schaltflächen: Design-Wechsel und Link zum Smart Home */
+.btn,.home{
+  font:inherit;color:var(--bar);background:transparent;border:1px solid currentColor;
+  border-radius:.4rem;cursor:pointer;
+}
+.btn{padding:.25rem .8rem}
+.home{display:inline-flex;align-items:center;justify-content:center;width:2.1rem;height:1.9rem;text-decoration:none}
+.home svg{width:1.3rem;height:1.3rem;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.btn:hover,.home:hover{color:var(--c-lbl)}
+.btn:focus-visible,.home:focus-visible{outline:2px solid var(--c-teal);outline-offset:2px}
+
+@media (prefers-reduced-motion:reduce){.stage,.num[role="img"],.wind-toggle,.sun-toggle,.view-toggle{transition:none}}
+
+/* ---------------------------------------------------------------------
+ *  8. MOBIL
+ *  Greift nur bei schmalen Fenstern (Telefon im Hochformat). Die Desktop-Darstellung
+ *  oben bleibt unverändert; hier wird nur das Raster neu geordnet.
+ *
+ *  Prinzip: Die Bühne wird ein zweispaltiges Raster, die Kacheln stehen untereinander
+ *  (breite Kacheln über beide Spalten, schmale paarweise nebeneinander). Jede Kachel
+ *  ist selbst ein "Container": --u wird auf ein Hundertstel ihrer eigenen Breite
+ *  umgerechnet, dadurch behält jede Kachel exakt ihr Aussehen und wird nur skaliert.
+ *  Die Seitenverhältnisse (aspect-ratio) entsprechen denen am Desktop.
+ * ------------------------------------------------------------------- */
+
+/* Telefon im Querformat: Desktop-Raster, aber auf volle Breite (Seite wird scrollbar),
+   statt klein auf die niedrige Fensterhöhe geschrumpft zu werden */
+@media (orientation:landscape) and (max-height:520px){
+  .app{padding:.3rem}
+  .stage{width:min(100%, 1400px)}
+}
+
+/* Telefon im Hochformat (und jedes schmale Fenster) */
+@media (max-width:700px){
+  .app{padding:.4rem .35rem .9rem;gap:.7rem}
+
+  /* Bühne = Raster mit zwei Spalten; 1px Abstand, dahinter die Linienfarbe ergibt die Trennlinien */
+  .stage{width:100%;aspect-ratio:auto;display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}
+  .row,.col{display:contents}                          /* Kacheln direkt ins Raster legen */
+  .stage .row > :not(:last-child),
+  .stage .col > .p + .p{border:0}                      /* Desktop-Linien aus, Raster-Linien an */
+
+  /* Jede Kachel: eigener Container, --u = 1/33 ihrer Breite (so groß wie am Desktop im Verhältnis) */
+  .p{container-type:inline-size;--u:3.04cqw}
+
+  /* Seitenverhältnisse der Kacheln (Breite : Höhe wie am Desktop) */
+  .p-temp,.p-gust{aspect-ratio:647 / 380}
+  .p-wind{aspect-ratio:670 / 380}
+  .p-hum,.p-avg{aspect-ratio:647 / 285}
+  .p-dew{aspect-ratio:670 / 285}
+  .p-rain,.p-press{aspect-ratio:660 / 280}
+  .p-scene{aspect-ratio:670 / 280}
+  .p-date,.p-uv{aspect-ratio:660 / 264}
+  .p-time,.p-sun{aspect-ratio:660 / 225}
+  .p-in{aspect-ratio:648 / 196}
+  .p-indew,.p-conn{aspect-ratio:648 / 147}
+
+  /* Reihenfolge und Breite: halbe Kacheln paarweise, breite über beide Spalten */
+  .p-temp{order:1}  .p-gust{order:2}                   /* Temperatur | Böen */
+  .p-hum{order:3}   .p-avg{order:4}                    /* Luftfeuchte | Windgeschwindigkeit */
+  .p-wind{order:5;grid-column:1 / -1}                  /* Windrichtung (Kompass) */
+  .p-dew{order:6;grid-column:1 / -1}                   /* Taupunkt | Gefühlt */
+  .p-rain{order:7}  .p-press{order:8}                  /* Regen | Luftdruck */
+  .p-scene{order:9;grid-column:1 / -1}                 /* Wetterszene */
+  .p-date{order:10} .p-uv{order:11}                    /* Datum | UV-Index + Mondphase */
+  .p-time{order:12} .p-sun{order:13}                   /* Zeit | Sonnenlicht */
+  .p-in{order:14;grid-column:1 / -1}                   /* Letzte Aktualisierung */
+  .p-indew{order:15;grid-column:1 / -1}                /* Batterie */
+  .p-conn{order:16;grid-column:1 / -1}                 /* Verbindung (Umschalter Außen/Innen) */
+
+  /* Schrift: Überschriften überall gleich groß und gut lesbar, Einheiten nicht zu klein */
+  .hd{font-size:12.5px}
+  .wday{font-size:13px}
+  .unit{font-size:max(10px, var(--s, calc(2 * var(--u))))}
+  .note{font-size:max(10px, var(--s, calc(1.5 * var(--u))))}
+
+  /* Statusleiste: größere Bedienflächen für den Finger */
+  .bar{gap:.5rem .6rem;font-size:.75rem}
+  #status{gap:.15rem .6rem}
+  .btn,.home{min-height:2.4rem}
+  .btn{padding:.35rem 1rem}
+  .home{width:2.6rem}
+}
+
+/* ---------------------------------------------------------------------
+ *  9. DIAGRAMME  (Seite wetter.php?ansicht=charts, gebaut von wetter_charts.js)
+ *  Eigenes Layout ohne feste Bühne: Kacheln fließen in einem Raster und passen sich der
+ *  Fensterbreite an (Telefon: eine Spalte). Farben kommen aus den --ch-* Variablen oben;
+ *  wetter_charts.js liest sie beim Zeichnen aus, daher gelten sie auch für das Design hell/dunkel.
+ * ------------------------------------------------------------------- */
+[hidden]{display:none !important}
+body.charts-page{display:block;padding-bottom:calc(env(safe-area-inset-bottom,0px) + .5rem)}
+.charts-app{max-width:1900px;margin:0 auto;padding:1rem .9rem .4rem}
+
+/* Kopfzeile: Titel, Umschalter Täglich/Wöchentlich, Stand */
+.charts-head{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem 1.2rem;margin-bottom:1rem}
+.charts-head h1{font-size:1.35rem;font-weight:800;letter-spacing:.01em}
+.charts-info{font-size:.85rem;color:var(--bar)}
+.charts-info.warn{color:var(--c-warn)}
+.charts-info.bad{color:var(--c-bad)}
+
+/* Umschalter mit zwei Schaltflächen */
+.seg-switch{display:inline-flex;border:1px solid var(--line);border-radius:.55rem;overflow:hidden}
+.seg-switch button{
+  font:inherit;font-weight:700;color:var(--c-lbl);background:transparent;border:0;
+  padding:.45rem 1rem;cursor:pointer;
+}
+.seg-switch button + button{border-left:1px solid var(--line)}
+.seg-switch button[aria-pressed="true"]{background:var(--c-teal);color:var(--page)}
+.seg-switch button:hover:not([aria-pressed="true"]){background:color-mix(in srgb, var(--c-teal) 20%, transparent)}
+.seg-switch button:focus-visible{outline:2px solid var(--c-teal);outline-offset:-3px}
+
+/* Abschnitte ("Außen", "Innen") und Raster der Diagramm-Kacheln */
+.ch-section{margin-bottom:1.4rem}
+.ch-section h2{font-size:1.05rem;font-weight:800;letter-spacing:.03em;margin:0 0 .6rem;color:var(--c-lbl)}
+/* Spalten je nach Breite: schmal (Telefon) 1, mittel 2, breit 3 Diagramme nebeneinander */
+.ch-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:.9rem}
+@media (min-width:760px){.ch-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (min-width:1180px){.ch-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+/* Monatlich (Tageswerte mit Min/Max-Fläche): auf großen Fenstern 1,5-mal so breit, also 2 Diagramme je Zeile.
+   Telefon und mittlere Breiten bleiben unverändert. data-range setzt wetter_charts.js. */
+@media (min-width:1180px){#charts-root[data-range="month"] .ch-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.ch-card{background:var(--ch-card);border:1px solid color-mix(in srgb, var(--line) 35%, transparent);border-radius:.7rem;padding:.7rem .8rem .5rem}
+.ch-card h3{display:flex;align-items:baseline;gap:.5rem;font-size:.95rem;font-weight:800;margin:0 0 .35rem;color:var(--c-lbl)}
+.ch-unit{font-size:.8rem;font-weight:600;opacity:.7}
+.ch-box{position:relative;height:250px}
+.ch-box canvas{display:block}
+.ch-empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:1rem;color:var(--c-lbl);opacity:.7;font-size:.9rem}
+
+@media (max-width:700px){
+  .charts-app{padding:.7rem .5rem .3rem}
+  .charts-head h1{font-size:1.15rem;flex-basis:100%}
+  .seg-switch button{padding:.45rem .8rem}
+  .ch-box{height:220px}
+}

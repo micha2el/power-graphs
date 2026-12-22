@@ -14,27 +14,247 @@
  *   7. Hauptablauf
  *   8. Ausgabe (Vollseite oder JSON mit den Werten der Wechselrichter-Grafik)
  *
- * Benötigt PHP >= 7.1
+ * Benötigt PHP >= 7.1 (empfohlen: cURL-Erweiterung für die Abrufe bei Shelly und FRITZ!Box)
  */
+
+declare(strict_types=1);
+
+########################################################################################
+## 0. Fehlerbehandlung und Schutz-Header
+##    Steht vor allem anderen, damit auch Fehler beim Laden der Konfiguration abgefangen werden.
+##    Fehler erscheinen nie in Seite oder JSON, sondern im Serverlog (error_log); der Browser bekommt eine
+##    allgemeine Meldung mit einer Kennung (ID), die im Log wiederzufinden ist.
+########################################################################################
+
+/** Kurze Kennung eines Fehlerfalls; steht im Log und in der Fehlerantwort, damit beides zusammenpasst. */
+function newErrorId(): string
+{
+    try {
+        return bin2hex(random_bytes(4));
+    } catch (Throwable $e) {
+        return dechex(mt_rand());
+    }
+}
+
+/** Schreibt eine Zeile ins Fehlerlog des Servers. */
+function logError(string $message): void
+{
+    error_log('[Energie-Dashboard] ' . $message);
+}
+
+/**
+ * Wie logError(), aber höchstens einmal je Schlüssel und $ttl Sekunden. Für Dauerzustände (z. B. Gerät nicht erreichbar),
+ * die sonst bei jeder Abfrage eine Zeile erzeugen würden. Die Sperre liegt als Datei im temporären Verzeichnis.
+ */
+function logOnce(string $key, string $message, int $ttl = 300): void
+{
+    try {
+        $file  = sys_get_temp_dir() . '/energie_dashboard_log_' . md5($key);
+        $mtime = is_file($file) ? filemtime($file) : false;
+        if ($mtime !== false && time() - $mtime < $ttl) {
+            return;
+        }
+        touch($file);
+    } catch (Throwable $e) {
+        // Sperre nicht möglich: lieber einmal zu oft protokollieren als gar nicht
+    }
+    logError($message);
+}
+
+/** Ist der Aufruf ein JSON-Endpunkt (Schaltbefehl oder Werte der Grafik)? */
+function isEndpointRequest(): bool
+{
+    return isset($_GET['switch']) || (($_GET['data'] ?? '') === 'picture');
+}
+
+/** Allgemeine Fehlerantwort (HTTP 500) ohne Einzelheiten; eine schon begonnene Ausgabe wird verworfen. */
+function sendErrorResponse(string $id): void
+{
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    $canSend = !headers_sent();
+    if ($canSend) {
+        http_response_code(500);
+        header('Cache-Control: no-store');
+    }
+    if (isEndpointRequest()) {
+        if ($canSend) {
+            header('Content-Type: application/json; charset=utf-8');
+        }
+        echo json_encode(['error' => 'Interner Fehler (ID ' . $id . ')'], JSON_UNESCAPED_UNICODE);
+        return;
+    }
+    if ($canSend) {
+        header('Content-Type: text/html; charset=utf-8');
+    }
+    echo '<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>Fehler</title></head><body>'
+       . '<p>Interner Fehler (ID ' . $id . '). Einzelheiten stehen im Serverlog.</p></body></html>';
+}
+
+/** Nicht abgefangene Ausnahme: protokollieren und allgemeine Fehlerantwort senden. */
+function handleUncaughtException(Throwable $e): void
+{
+    $id = newErrorId();
+    logError(sprintf("Fehler %s: %s: %s in %s:%d\n%s", $id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $e->getTraceAsString()));
+    sendErrorResponse($id);
+}
+
+/** Fataler Fehler (z. B. fehlende Konfigurationsdatei, Zeitüberschreitung): protokollieren und Fehlerantwort senden. */
+function handleShutdown(): void
+{
+    $error = error_get_last();
+    if ($error !== null && ($error['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR))) {
+        $id = newErrorId();
+        logError(sprintf('Fataler Fehler %s: %s in %s:%d', $id, $error['message'], $error['file'], $error['line']));
+        sendErrorResponse($id);
+    }
+}
+
+/**
+ * Schutz-Header für jede Antwort von index.php (Seite und JSON): kein Einbetten in fremde Seiten (Clickjacking),
+ * kein Erraten des Dateityps, Referrer nur innerhalb der eigenen Seite. JSON-Antworten dürfen nichts nachladen.
+ */
+function sendBaseHeaders(): void
+{
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');
+    header('Referrer-Policy: same-origin');
+    header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+    if (isEndpointRequest()) {
+        header("Content-Security-Policy: default-src 'none'; frame-ancestors 'none'");
+    }
+}
+
+/**
+ * Werte aller Inline-Ereignisattribute (onclick u. ä.) im HTML, dazu die von index.js gesetzten (JS_DYNAMIC_HANDLERS).
+ * Die Content-Security-Policy gibt genau diese Werte per Hash frei; ein eingeschleustes onclick="..." passt dazu nicht.
+ *
+ * @return string[]
+ */
+function inlineHandlerValues(string $html): array
+{
+    $values = [];
+    if (preg_match_all('/\son[a-z]+\s*=\s*(?:"([^"]*)"|\'([^\']*)\')/i', $html, $matches, PREG_SET_ORDER)) {
+        foreach ($matches as $match) {
+            $raw      = ($match[1] ?? '') !== '' ? $match[1] : ($match[2] ?? '');
+            $values[] = html_entity_decode($raw, ENT_QUOTES | ENT_HTML5, 'UTF-8');   // der Browser hasht den entschlüsselten Wert
+        }
+    }
+    return array_values(array_unique(array_merge($values, JS_DYNAMIC_HANDLERS)));
+}
+
+/**
+ * Content-Security-Policy der Seite (Betriebsart siehe CSP_MODE). Bilder, Stile, Skripte und XHR nur von der eigenen Seite;
+ * keine Plugins, kein <base>-Trick, keine fremden Formularziele, kein Einbetten in andere Seiten.
+ * 'strict': Inline-Skripte nur mit $nonce, onclick-Attribute nur mit passendem Hash ('unsafe-hashes').
+ * Stil-Attribute im HTML (style="...") bleiben erlaubt, weil die Seite sie verwendet.
+ *
+ * @param string[] $handlerValues Werte der Inline-Ereignisattribute
+ */
+function buildCsp(string $nonce, array $handlerValues): string
+{
+    if (CSP_MODE === 'compat') {
+        $script = "script-src 'self' 'unsafe-inline'";   // ohne Nonce/Hash, sonst würde 'unsafe-inline' ignoriert
+    } else {
+        $hashes = [];
+        foreach ($handlerValues as $value) {
+            $hashes[] = "'sha256-" . base64_encode(hash('sha256', $value, true)) . "'";
+        }
+        $script = "script-src 'self' 'nonce-{$nonce}' 'unsafe-hashes' " . implode(' ', $hashes);
+    }
+    return implode('; ', [
+        $script,
+        "default-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    ]);
+}
+
+/** Sendet die Content-Security-Policy der Seite (nach dem Aufbau des HTML, weil die Hashes daraus entstehen). */
+function sendPageSecurityHeaders(string $html, string $nonce): void
+{
+    if (CSP_MODE === 'off') {
+        return;
+    }
+    $name = CSP_REPORT_ONLY ? 'Content-Security-Policy-Report-Only' : 'Content-Security-Policy';
+    header($name . ': ' . buildCsp($nonce, inlineHandlerValues($html)));
+}
+
+error_reporting(E_ALL);
+ini_set('display_errors', '0');   // Fehler nie in Seite oder JSON ausgeben
+ini_set('log_errors', '1');
+ob_start();                       // Ausgabe puffern: bei einem Fehler wird eine halbfertige Seite verworfen
+
+set_error_handler(function (int $severity, string $message, string $file, int $line): bool {
+    if (!(error_reporting() & $severity)) {
+        return false;             // mit @ unterdrückt
+    }
+    if ($severity & (E_DEPRECATED | E_USER_DEPRECATED)) {
+        logOnce('deprecated:' . $file . ':' . $line, "Veraltete Funktion: {$message} in {$file}:{$line}");
+        return true;              // nur protokollieren
+    }
+    // Beim Laden der Konfigurationsdateien (config.php, dect_overwrite.config.php) und bei WARNINGS_THROW = false werden
+    // Warnungen nur protokolliert; sonst würde eine harmlose Warnung in der Konfiguration die ganze Seite stoppen.
+    if (!empty($GLOBALS['lenient_errors']) || (defined('WARNINGS_THROW') && !WARNINGS_THROW)) {
+        logOnce('warning:' . $file . ':' . $line, "Warnung: {$message} in {$file}:{$line}");
+        return true;
+    }
+    throw new ErrorException($message, 0, $severity, $file, $line);   // Warnungen und Hinweise werden zu Ausnahmen
+});
+set_exception_handler('handleUncaughtException');
+register_shutdown_function('handleShutdown');
+sendBaseHeaders();
 
 ########################################################################################
 ## 1. Konfiguration
 ########################################################################################
+$GLOBALS['lenient_errors'] = true;    // Warnungen in der Konfiguration nur protokollieren
 require __DIR__ . '/config.php';
+$GLOBALS['lenient_errors'] = false;
 
 const DEBUG               = false;
 const SCALE               = 1000;   // Umrechnung Rohwerte -> W bzw. kWh
 const BATTERY_MIN_PERCENT = 10;
 const SHOW_DECT_TOGGLE    = true;   // Boiler-Schalter (AUS / AUTO / AN) und Status-Pill in der Grafik anzeigen
-const PICTURE_REFRESH_MS = 1000;   // Aktualisierung der Wechselrichter-Grafik per XHR
+const PICTURE_REFRESH_MS = 2000;   // Aktualisierung der Wechselrichter-Grafik per XHR
 const DECT_OVERWRITE_FILE = '/home/tmp_www/dect_overwrite.tmp';   // Marker-Datei Zwangs-aus (siehe dect_overwrite.php)
 const DECT_FORCE_ON_FILE  = '/home/tmp_www/dect_force_on.tmp';    // Marker-Datei Zwangs-an
 const SHELLY_STATUS_URL   = 'http://192.168.1.190/rpc/Shelly.GetStatus'; // '' = Lampe deaktivieren
+const SHELLY_SAUNA_URL   = 'http://192.168.1.191/rpc/EM.GetStatus?id=0'; // Status der Sauna
+const SHELLY_SENSOR_DATA = '/var/www/html/shelly_sensor_data/sensor_data.tmp'; // H&T Sensor data
 const SWITCH_STATE_DIR    = '/home/tmp_www';   // Ablage der Schaltzustände (TV, Drucker), siehe saveSwitchState()
+
+// Content-Security-Policy der Seite (die onclick-Attribute bleiben im HTML, sie werden per Hash freigegeben):
+//   'strict' = Skripte nur von der eigenen Seite, Inline-Skripte nur mit Nonce, onclick nur mit passendem Hash
+//              (benötigt Chrome >= 69, Firefox >= 105, Safari >= 15.4; in älteren Browsern funktionieren die onclick-Schalter nicht)
+//   'compat' = wie 'strict', erlaubt aber alle Inline-Skripte ('unsafe-inline'); funktioniert in jedem Browser, schützt weniger
+//   'off'    = keine Content-Security-Policy
+// Fehlerverhalten: true = eine PHP-Warnung in index.php bricht die Anfrage ab (HTTP 500 mit Kennung, Einzelheiten im Serverlog);
+// false = Warnungen werden nur protokolliert und die Anfrage läuft weiter
+const WARNINGS_THROW  = true;
+
+const CSP_MODE        = 'strict';
+const CSP_REPORT_ONLY = false;   // true: Verstöße nur in der Browser-Konsole melden, nichts blockieren (zum Ausprobieren)
+const JS_DYNAMIC_HANDLERS = ['toggleLamp(true);', 'toggleLamp(false);'];   // onclick-Werte, die index.js per setAttribute setzt
+
+// Mobile Ansicht: Das Layout ist für ca. 1000 px Breite gebaut und wird auf dem Handy auf die Bildschirmbreite verkleinert
+// (wie bisher ohne Angabe). 'width=device-width, initial-scale=1' würde stattdessen neu umbrechen; dann müssten Menü und Bild neu abgestimmt werden.
+const VIEWPORT_CONTENT = 'width=980';
+
+// Attribute, die der Server per JSON ('attrs') setzen darf; der Browser setzt nur diese (siehe applyValues in der Seite).
+// Dort gehören nur Darstellungswerte hin, niemals Ereignis-Attribute (onclick ...) oder Adressen (href).
+const PICTURE_ATTRS = ['filter', 'opacity', 'y', 'width', 'height', 'transform', 'd', 'stroke-width', 'data-mode', 'fill', 'font-weight', 'color'];
 
 const NAV_ITEMS = [
     ['label' => 'Quickinfo', 'href' => 'index_quick.php',  'icon' => 'pics/icon_quickinfo.svg'],
     ['label' => 'Tables',    'href' => 'index_tables.php', 'icon' => 'pics/icon_tables.svg'],
+    ['label' => 'Wetter',    'href' => 'wetter.php', 'icon' => 'pics/icon_weather.svg'],   // Ziel bei Bedarf anpassen
 ];
 
 // Einstellungen aus config.php einmalig normalisieren (fehlende Werte -> Standard)
@@ -70,25 +290,124 @@ function h($value): string
     return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
+/** Liest eine Datei vollständig; null bei jedem Fehler (fehlt, nicht lesbar, Lesefehler). */
+function readFileOrNull(string $path): ?string
+{
+    if ($path === '' || !is_file($path) || !is_readable($path)) {
+        return null;
+    }
+    try {
+        $content = file_get_contents($path);
+    } catch (Throwable $e) {
+        return null;   // z. B. Datei wurde zwischen Prüfung und Lesen entfernt
+    }
+    return $content === false ? null : $content;
+}
+
+/** Änderungszeit einer Datei (Unix-Zeit); null, wenn sie nicht ermittelt werden kann. */
+function getFileMtime(string $path): ?int
+{
+    if ($path === '' || !file_exists($path)) {
+        return null;
+    }
+    try {
+        $time = filemtime($path);
+    } catch (Throwable $e) {
+        return null;
+    }
+    return $time === false ? null : $time;
+}
+
 /** Liest eine Datei; bei Fehler wird eine Meldung gesammelt und null geliefert. */
 function readDataFile(string $path, array &$errors): ?string
 {
-    $content = is_readable($path) ? file_get_contents($path) : false;
-    if ($content === false) {
+    $content = readFileOrNull($path);
+    if ($content === null) {
         $errors[] = 'Datei nicht lesbar: ' . $path;
         return null;
     }
     return $content;
 }
 
+/** Parst XML ohne Netzwerkzugriff und ohne Warnungen; null bei leerem oder ungültigem XML. */
+function parseXml(?string $text): ?SimpleXMLElement
+{
+    if ($text === null || trim($text) === '') {
+        return null;
+    }
+    $previous = libxml_use_internal_errors(true);
+    $xml      = simplexml_load_string($text, 'SimpleXMLElement', LIBXML_NONET);
+    libxml_clear_errors();
+    libxml_use_internal_errors($previous);
+    return $xml === false ? null : $xml;
+}
+
 /**
- * URL einer statischen Datei mit Versionsnummer (Änderungszeit) als Cache-Buster.
- * Ändert sich die Datei, ändert sich die URL, und der Browser lädt sie neu.
+ * HTTP-GET mit kurzen Zeitlimits (Verbindungsaufbau und Gesamtdauer). Nutzt cURL; ohne cURL-Erweiterung dient
+ * file_get_contents als Ersatz (benötigt allow_url_fopen). Liefert den Antworttext oder null.
+ * Misserfolge werden höchstens alle 5 Minuten je $logKey ins Log geschrieben (ohne Adressbestandteile hinter dem "?",
+ * dort können Zugangsdaten oder Session-IDs stehen).
+ *
+ * @param bool $verifySsl       Zertifikat prüfen (nur https)
+ * @param bool $failOnHttpError bei HTTP-Status >= 400 null liefern (sonst wird der Antworttext trotzdem geliefert)
+ */
+function httpGet(string $url, float $timeout, bool $verifySsl, bool $failOnHttpError, string $logKey): ?string
+{
+    $safeUrl = (string)preg_replace('/\?.*$/', '?…', $url);
+    try {
+        if (function_exists('curl_init')) {
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER    => true,
+                CURLOPT_CONNECTTIMEOUT_MS => (int)round($timeout * 1000),
+                CURLOPT_TIMEOUT_MS        => (int)round($timeout * 1000),
+                CURLOPT_FOLLOWLOCATION    => false,
+                CURLOPT_FAILONERROR       => $failOnHttpError,
+                CURLOPT_SSL_VERIFYPEER    => $verifySsl,
+                CURLOPT_SSL_VERIFYHOST    => $verifySsl ? 2 : 0,
+                CURLOPT_PROTOCOLS         => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+                CURLOPT_USERAGENT         => 'Energie-Dashboard',
+            ]);
+            $body  = curl_exec($ch);
+            $error = $body === false ? curl_error($ch) : '';
+            unset($ch);   // schließt das Handle (curl_close ist ab PHP 8.5 veraltet)
+            if ($body === false) {
+                logOnce($logKey, "HTTP-Abruf fehlgeschlagen ({$safeUrl}): {$error}");
+                return null;
+            }
+            return (string)$body;
+        }
+        if (!(bool)ini_get('allow_url_fopen')) {
+            logOnce('kein-http', 'HTTP-Abrufe (Shelly, FRITZ!Box) sind nicht möglich: weder die cURL-Erweiterung noch allow_url_fopen sind verfügbar');
+            return null;
+        }
+        $context = stream_context_create([
+            'http' => ['timeout' => $timeout, 'ignore_errors' => !$failOnHttpError],
+            'ssl'  => ['verify_peer' => $verifySsl, 'verify_peer_name' => $verifySsl],
+        ]);
+        $body = file_get_contents($url, false, $context);
+        if ($body === false) {
+            logOnce($logKey, "HTTP-Abruf fehlgeschlagen ({$safeUrl})");
+            return null;
+        }
+        return $body;
+    } catch (Throwable $e) {
+        logOnce($logKey, "HTTP-Abruf fehlgeschlagen ({$safeUrl}): " . $e->getMessage());
+        return null;
+    }
+}
+
+/**
+ * URL einer statischen Datei (index.js, index.css) mit Versionsparameter als Cache-Buster: Ändert sich der Inhalt der Datei,
+ * ändert sich die URL, und der Browser lädt sie sofort neu; solange sie gleich bleibt, kommt sie aus dem Cache.
+ * Die Version ist ein Hash des Dateiinhalts und damit unabhängig von Änderungszeit und Uhr (anders als filemtime, das sich
+ * z. B. bei Uploads mit erhaltenem Zeitstempel nicht ändert). Ist die Datei für PHP nicht lesbar, wird die aktuelle Zeit
+ * verwendet: dann ändert sich die URL bei jedem Seitenaufruf, und es wird nie ein veralteter Stand aus dem Cache geladen.
  */
 function assetUrl(string $file): string
 {
-    $mtime = @filemtime(__DIR__ . '/' . $file);
-    return $file . ($mtime ? '?v=' . $mtime : '');
+    $content = readFileOrNull(__DIR__ . '/' . $file);
+    return $file . '?v=' . ($content !== null ? substr(md5($content), 0, 12) : (string)time());
 }
 
 /** Position (nullbasiert) in $home_specials, die zu special_device_NN gehört: 01 -> 0, 02 -> 1, 03 -> 2, 04 -> 3. */
@@ -100,7 +419,7 @@ function specialPosition(string $nr): int
 /** AIN ohne Leerzeichen, für Vergleiche ("12345 0123456" entspricht "123450123456"). */
 function normalizeAin(string $ain): string
 {
-    return preg_replace('/\s+/', '', $ain);
+    return (string)preg_replace('/\s+/', '', $ain);
 }
 
 /**
@@ -144,9 +463,6 @@ const SVG_ICONS = [
         ['path', 'd', 'M52.919,79.223H52.87H40.362h-0.047V45.138c0-1.018,1.789-2.434,2.959-2.434h6.572c1.172,0,3.023,1.416,3.023,2.434v0.184c0.008,0.068,0.049,0.087,0.049,0.172V79.223z'],
         ['path', 'd', 'M68.612,79.223h-0.049H56.058h-0.051V49.697c0-1.018,1.791-2.433,2.963-2.433h6.572c0.676,0,1.543,0.485,2.188,1.079c0.188,0.141,0.338,0.307,0.473,0.49c0.023,0.031,0.045,0.055,0.066,0.086c0.195,0.301,0.344,0.619,0.344,0.957V79.223z'],
         ['path', 'd', 'M52.851,27.771l-6.018-5.653l4.525-6.933l-8.244-0.466l-0.986-8.196l-6.611,4.947l-6.041-5.652l-1.889,8.037l-8.238-0.46l3.688,7.375l-6.609,4.947l7.6,3.274l-1.881,8.05l7.896-2.391l3.744,7.368l4.527-6.902l7.592,3.242l-0.957-8.202L52.851,27.771z M43.537,28.14c-1.289,2.402-3.236,3.997-5.85,4.783c-2.595,0.785-5.099,0.534-7.508-0.753c-2.408-1.287-4.008-3.235-4.795-5.847c-0.786-2.612-0.538-5.118,0.753-7.521c1.287-2.401,3.238-3.996,5.849-4.782c2.611-0.786,5.116-0.536,7.518,0.75c2.402,1.289,4,3.239,4.787,5.85C45.078,23.233,44.827,25.738,43.537,28.14z'],
-    ],
-    'battery' => [
-        ['path', 'd', 'M66.98,23.292h-4.813v-4.892H48.871v4.892H36.206v-4.892H22.909v4.892h-4.85c-3.068,0-5.579,2.511-5.579,5.573v32.203c0,3.064,2.511,5.566,5.579,5.566L66.98,66.64c3.064,0,5.578-2.502,5.578-5.572V28.864C72.559,25.802,70.045,23.292,66.98,23.292z M35.875,48.401h-6.391v6.419h-4.096v-6.419h-6.394V44.33h6.394v-6.387h4.096v6.387h6.391V48.401z M64.344,48.028h-4.836h-3.863h-4.83v-4.213h4.83h3.863h4.836V48.028z'],
     ],
     'grid' => [
         ['polygon', 'points', '51.239,79.899 33.679,80.163 37.28,50 17.649,50 38.329,40.512 38.849,33 21.835,33 39.919,24.06 42.509,5.043 45.075,24.041 63.062,33 46.13,33 46.651,40.541 67.39,50 47.683,50'],
@@ -219,17 +535,31 @@ function svgLabel(
     return svgTag('svg', ['height' => 6, 'width' => $width, 'x' => $x, 'y' => $y], svgTag('g', [], $rect . $label));
 }
 
-/** Richtungspfeil; Drehung und Farbe stammen aus dem Grafik-Zustand (Standard: Haus-Pfeil). */
-function svgIndicator(string $name, float $x, float $y, array $st): string
+/** Drehung des Pfeils um die Mitte seines Zeichenfelds: Spitze nach unten (Fluss nach unten) oder nach oben. */
+function arrowTransform(bool $down): string
 {
-    $transform  = $st["indicator-{$name}-rot"]['transform'] ?? 'rotate(0 7.5 7.5)';
+    return sprintf('rotate(%d %s %s)', $down ? 0 : 180, ARROW_BOX / 2, ARROW_BOX / 2);
+}
+
+/** Richtungspfeil, mittig auf (cx, cy); Drehung und Farbe stammen aus dem Grafik-Zustand (Standard: Pfeil nach unten, orange). */
+function svgIndicator(string $name, float $cx, float $cy, array $st): string
+{
+    $c          = ARROW_BOX / 2;   // Mitte des Zeichenfelds = Drehpunkt
+    $transform  = $st["indicator-{$name}-rot"]['transform'] ?? arrowTransform(true);
     $colorClass = $st["indicator-{$name}-color"]['class']   ?? 'svg-orange-fill';
 
-    $arrow = svgTag('polygon', ['class' => 'ind-outline', 'fill' => '#ffffff', 'points' => '1.5,0.5 13.5,0.5 7.5,15'])   // Rand folgt der Hintergrundfarbe
-           . svgTag('polygon', ['class' => $colorClass, 'id' => "indicator-{$name}-color", 'points' => '2,0.0 13,0.0 7.5,13.5']);
-    $group = svgTag('g', ['id' => "indicator-{$name}-rot", 'transform' => $transform], $arrow);
+    // Flaches, breites Dreieck (Spitze nach unten); die dicke Kontur in Hintergrundfarbe (Klasse ind-outline, abgerundete Ecken)
+    // setzt es von der gleichfarbigen Leitung ab. Dreieck und Kontur haben dieselben Punkte.
+    $points = sprintf('%s,%s %s,%s %s,%s', $c - ARROW_W / 2, $c - ARROW_H / 2, $c + ARROW_W / 2, $c - ARROW_H / 2, $c, $c + ARROW_H / 2);
+    $arrow  = svgTag('polygon', [
+                  'class' => 'ind-outline', 'fill' => '#ffffff', 'stroke' => '#ffffff',
+                  'stroke-width' => 2 * ARROW_GAP, 'stroke-linejoin' => 'round', 'points' => $points,
+              ])
+            . svgTag('polygon', ['class' => $colorClass, 'id' => "indicator-{$name}-color", 'points' => $points]);
+    $group  = svgTag('g', ['id' => "indicator-{$name}-rot", 'transform' => $transform], $arrow);
     return svgTag('svg', [
-        'height' => 10, 'id' => "indicator-{$name}", 'viewBox' => '0 0 15 15', 'width' => 10, 'x' => $x, 'y' => $y,
+        'height' => ARROW_BOX, 'id' => "indicator-{$name}", 'viewBox' => '0 0 ' . ARROW_BOX . ' ' . ARROW_BOX,
+        'width' => ARROW_BOX, 'x' => $cx - $c, 'y' => $cy - $c,
     ], $group);
 }
 
@@ -237,16 +567,51 @@ function svgIndicator(string $name, float $x, float $y, array $st): string
 ## 4. Grafik-Zustand und SVG-Container
 ########################################################################################
 
+// Lage der Hauptelemente (viewBox 110 x 100, Mittelachse x = 55): Batterie oben, Wechselrichter in der Mitte, Haus unten.
+// Links oben die DC-Symbole, rechts oben der Netzanschluss. Rechts unten steht die Spalte mit Boiler, Pumpe und Sauna.
+const INVERTER_CENTER = [55, 50];
+const BATTERY_CENTER  = [55, 13];   // etwas höher als die anderen Kreise der oberen Reihe: darunter liegen noch zwei Pillen und der Pfeil
+const GRID_CENTER     = [95, BATTERY_CENTER[1]];   // Netzanschluss (Strommast): auf Höhe der Batterie; x = Spiegelbild der DC-Anbindung links
+const HOME_CENTER     = [55, 85];   // Mittelpunkt des Haus-Kreises
+// Richtungspfeile auf den Verbindungen (Netz, Batterie, Haus): alle gleich, kurz und flach (Öffnungswinkel an der Spitze etwa 94°).
+// Die Spitze ist breiter als die Leitung (3) und steht seitlich über; die Kontur in Hintergrundfarbe trennt sie von der Leitung.
+const ARROW_W         = 6.4;        // Breite der Pfeilspitze
+const ARROW_H         = 3.0;        // Länge in Flussrichtung
+const ARROW_GAP       = 0.6;        // Stärke der Kontur (weißer Zwischenabstand)
+const ARROW_BOX       = 8;          // Kantenlänge des quadratischen Zeichenfelds (Mitte = Drehpunkt)
+const CONSUMER_DY     = 13.5;       // Verschiebung der rechten Spalte (Boiler, Pumpe) nach unten
+
+// Verbraucher mit Leitung zum Haus: Pumpe rechts und Sauna links liegen auf derselben Höhe (CONNECTOR_Y), und zwar
+// genau in der Lücke zwischen den Ringen von Lampe (oben) und TV (unten); so verlaufen die Leitungen ungehindert.
+const PUMP_POS        = [90, 66 + CONSUMER_DY];                         // linke obere Ecke des Pumpen-Symbols (9 x 9)
+const CONNECTOR_Y     = 66 + CONSUMER_DY + 4.5;                         // Höhe der Leitungen = Mitte der Pumpe
+const SAUNA_POS       = [3, 53 + CONSUMER_DY];                          // linke obere Ecke der Sauna (15 x 15, wie der Boiler)
+
+// Sensor-Karte am Haus (Shelly H&T): Temperatur groß, darunter Luftfeuchte und Batterie mit Prozentzahl. Sie steht rechts neben
+// dem Haus zwischen der Pille "651 W" und der Pumpenleitung, links von der Spalte mit Boiler und Pumpe.
+const SENSOR_CARD_POS    = [69, 71.5];     // linke obere Ecke
+const SENSOR_CARD_W      = 22.5;
+const SENSOR_CARD_H      = 11.2;
+const SENSOR_BATTERY_LOW = 20;             // Sensor-Batterie: bis zu diesem Stand (%) werden Symbol und Zahl orange
+const SENSOR_BAT_INNER   = 2.3;            // Breite der Füllung im Batterie-Symbol bei 100 %
+
 // Boiler-Schiebeschalter mit 3 Positionen (Reihenfolge = Positionen von links nach rechts)
 //   off  = Zwangs-aus (rotes Kreuz), auto = Standard, on = Zwangs-an (grüner Haken)
+// Batterie und Netzanschluss: gleich große Kreise (r = 10,2; die großen Kreise haben r = 14). Alle Maße der Batterieanzeige
+// sind auf r = 14 entworfen und werden mit BATTERY_SCALE verkleinert; bei 100 % muss der Ladestand in den Kreis passen. Füllstandsanzeige (relativ zur Kreismitte): Füllbereich von unten nach oben
+const BATTERY_R            = 10.2;                    // Radius der beiden Kreise oben (Batterie und Netzanschluss): gleich groß
+const BATTERY_SCALE        = BATTERY_R / 14;
+const BATTERY_LEVEL_BOTTOM = 5.1 * BATTERY_SCALE;     // Unterkante des Füllbereichs
+const BATTERY_LEVEL_HEIGHT = 12.2 * BATTERY_SCALE;    // Höhe bei 100 %
+
 const BOILER_MODES = [   // Farben kommen aus index.css (Klassen svg-red, svg-grey, svg-green und die -stroke-Varianten)
     'off'  => ['label' => 'AUS',  'fill' => 'svg-red',   'stroke' => 'svg-red-stroke'],
     'auto' => ['label' => 'AUTO', 'fill' => 'svg-grey',  'stroke' => 'svg-grey-stroke'],
     'on'   => ['label' => 'AN',   'fill' => 'svg-green', 'stroke' => 'svg-green-stroke'],
 ];
 const BOILER_CENTER_X = 99.5;   // horizontale Mitte des Boilers (Schalter und Pills sind darauf zentriert)
-const BOILER_SWITCH_CY = 43.2;  // Schalter: Mittelpunkt (y)
-const BOILER_ROW_Y    = 48;     // Zeile mit Leistungs- und Status-Pill (y)
+const BOILER_SWITCH_CY = 43.2 + CONSUMER_DY;  // Schalter: Mittelpunkt (y)
+const BOILER_ROW_Y    = 48 + CONSUMER_DY;     // Zeile mit Leistungs- und Status-Pill (y)
 const BOILER_POWER_W  = 10;     // Breite der Leistungs-Pill
 const BOILER_STATE_W  = 9;      // Breite der Status-Pill
 const BOILER_PILL_GAP = 1;      // Abstand zwischen den Pills
@@ -258,10 +623,10 @@ const BOILER_SWITCH_W = BOILER_POWER_W + BOILER_PILL_GAP + BOILER_STATE_W;   // 
 // Alle Elemente eines Kreises tragen die Nummer in ihrer ID, z. B. text-special-device-04_a, image-special-device-04,
 // ring-special-device-04. Auch die JSON-Werte verwenden diese IDs. 'label' = Lage des Leistungswerts in der Grafik.
 const SPECIAL_DEVICES = [
-    '01' => ['name' => 'Boiler',  'label' => [94.5, 48]],
-    '02' => ['name' => 'Pumpe',   'label' => [98.5, 68]],
-    '03' => ['name' => 'TV',      'label' => [68, 94],  'switch' => 'tv'],
-    '04' => ['name' => 'Drucker', 'label' => [92, 94],  'switch' => 'printer'],
+    '01' => ['name' => 'Boiler',  'label' => [94.5, 48 + CONSUMER_DY]],
+    '02' => ['name' => 'Pumpe',   'label' => [98.5, 68 + CONSUMER_DY]],
+    '03' => ['name' => 'TV',      'label' => [HOME_CENTER[0] - 17, 94], 'switch' => 'tv'],        // rechts unten am Ring
+    '04' => ['name' => 'Drucker', 'label' => [HOME_CENTER[0] + 7, 94],  'switch' => 'printer'],   // links unten am Ring
 ];
 // 'switch' = Name des Geräts im Schaltbefehl (index.php?switch=on|off&device=<Name>). Nur Kreise mit diesem Eintrag haben eine
 // Schaltfunktion (Tipp auf den Ring); die AIN kommt aus der Position des Kreises in $home_specials. Der Boiler (01) hat seinen
@@ -301,7 +666,7 @@ function buildPictureState(array $p): array
     $st['text-dc']       = ['text' => "{$p['dc']} W"];
     $st['text-dc-small'] = ['text' => "{$p['dcSmall']} W"];
 
-    // Batterie (positive Leistung = Entladen)
+    // Batterie (positive Leistung = Entladen). Sie liegt über dem Wechselrichter: Entladen = Pfeil nach unten, Laden = nach oben
     $bat         = $p['battery'];
     $discharging = $bat > 0;
     $color       = $discharging ? 'orange' : 'green';
@@ -310,11 +675,12 @@ function buildPictureState(array $p): array
     $st['text-battery-cap']         = ['text'  => "{$p['batteryCapacity']} Wh"];
     $st['canvas-text-battery']      = ['class' => "svg-{$color}"];
     $st['text-battery']             = ['text'  => "{$bat} W"];
-    $st['text-battery-soc']         = ['text'  => $p['soc'] . '%' . ($p['soc'] < 40 ? ' (' . BATTERY_MIN_PERCENT . '%)' : '')];
+    $st['text-battery-soc']         = ['text'  => $p['soc'] . '%'];
+    $st['battery-level']            = ['class' => batteryLevelClass($p['soc']), 'attrs' => batteryLevelAttrs($p['soc'])];   // Füllstand: Höhe und Farbe der Füllung
     $st['text-battery-cycles']      = ['text'  => "{$p['cycles']} Cycles"];
     $st['canvas-text-battery-time'] = ['class' => $discharging ? 'svg-orange-light' : 'svg-green-light'];
     $st['text-battery-time']        = ['text'  => estimateBatteryTime($bat, $p['soc'], $p['batteryCapacity'])];
-    $st['indicator-battery-rot']    = ['transform' => 'rotate(' . ($discharging ? 180 : 0) . ' 7.5 7.5)'];
+    $st['indicator-battery-rot']    = ['transform' => arrowTransform($discharging)];
     $st['indicator-battery-color']  = ['class' => $discharging ? 'svg-orange-fill' : 'svg-green'];
 
     // Netz (positive Leistung = Bezug)
@@ -325,7 +691,7 @@ function buildPictureState(array $p): array
     $st['canvas-grid']           = ['class' => "svg-{$color}"];
     $st['canvas-text-grid']      = ['class' => "svg-{$color}"];
     $st['text-grid']             = ['text'  => "{$grid} W"];
-    $st['indicator-grid-rot']    = ['transform' => 'rotate(' . ($importing ? 0 : 180) . ' 7.5 7.5)'];
+    $st['indicator-grid-rot']    = ['transform' => arrowTransform($importing)];
     $st['indicator-grid-color']  = ['class' => $importing ? 'svg-orange-fill' : 'svg-green'];
 
     // Haus
@@ -375,6 +741,18 @@ function iconAttrs(bool $off, string $onFilter = 'none'): array
     return $off
         ? ['filter' => 'url(#icon-off)', 'opacity' => ICON_OFF_OPACITY]
         : ['filter' => $onFilter, 'opacity' => '1'];
+}
+
+/**
+ * Zustand des Sauna-Symbols aus dem Verbrauchstext ("1234.57 W"): ausgegraut bei 0 W (wie die anderen Geräte),
+ * sonst bzw. wenn der Wert unbekannt ist ("– W", null) das Original.
+ */
+function saunaIconAttrs(?string $sauna): array
+{
+    if ($sauna === null || !preg_match('/-?\d+(?:\.\d+)?/', $sauna, $m)) {
+        return iconAttrs(false);
+    }
+    return iconAttrs(ceil((float)$m[0]) <= 0);
 }
 
 /** Attribute eines Elements: feste Werte, überschrieben durch den Zustand (attrs). */
@@ -435,13 +813,12 @@ const ICON_OFF_OPACITY  = '0.45';                   // Deckkraft ausgegrauter Sy
 
 // Haus: Lampe, TV und Drucker sitzen in gleich großen, dünnen grünen Ringen (alle mit Schaltfunktion) und sind nur waagrecht mit dem Haus verbunden.
 // Die Symbole (pics/*.svg, runde Plaketten von 10 x 10) werden auf DEVICE_ICON_SIZE skaliert und im Ring zentriert.
-const HOME_CENTER       = [85, 85];          // Mittelpunkt des Haus-Kreises
 const HOME_LINE_WIDTH   = 0.6;               // Linienstärke der dünnen Verbindungen
 const DEVICE_RING_R     = 5;                 // Radius der Ringe
 const DEVICE_ICON_SIZE  = 7;                 // Kantenlänge, in die das Symbol eingepasst wird
-const LAMP_CENTER       = [65.5, 75];        // Mitte des Rings um die Lampe
-const TV_CENTER         = [65.5, 93];        // gleiche x-Mitte wie die Lampe: beide Ringe liegen exakt übereinander
-const PRINTER_CENTER    = [104.5, 93];       // spiegelbildlich zum TV (gleicher Abstand zur Haus-Mitte)
+const LAMP_CENTER       = [HOME_CENTER[0] - 19.5, 75];    // Mitte des Rings um die Lampe
+const TV_CENTER         = [HOME_CENTER[0] - 19.5, 93];    // gleiche x-Mitte wie die Lampe: beide Ringe liegen exakt übereinander
+const PRINTER_CENTER    = [HOME_CENTER[0] + 19.5, 93];    // spiegelbildlich zum TV (gleicher Abstand zur Haus-Mitte)
 
 /**
  * DC-Bereich oben links: großes Symbol (Wechselrichter-Strings) und rechts daneben, überlappend,
@@ -450,53 +827,120 @@ const PRINTER_CENTER    = [104.5, 93];       // spiegelbildlich zum TV (gleicher
  */
 function buildDcContainer(array $st): string
 {
+    $mx = INVERTER_CENTER[0];   // die Leitungen enden in der Mitte des Wechselrichters
     // Leitungen zuerst, damit die Symbole darüber liegen
-    $svg  = svgPolyline('line-dc',       'svg-green-stroke', '15,15 15,45 50,45');
-    $svg .= svgPolyline('line-dc-small', 'svg-green-stroke', '32,15 32,40 50,40');
+    $svg  = svgPolyline('line-dc',       'svg-green-stroke', "15,15 15,45 {$mx},45");
+    $svg .= svgPolyline('line-dc-small', 'svg-green-stroke', "30.5,15 30.5,40 {$mx},40");
 
     // Symbole: das kleine liegt über dem großen; ein weißer Rand trennt die überlappenden Kreise
     $svg .= svgCircle('canvas-dc', 15, 15, 'svg-green');
-    $svg .= svgCircle('canvas-dc-small', 32, 15, 'svg-green dc-outline', 8, ['stroke' => '#ffffff', 'stroke-width' => 0.8]);   // Rand folgt der Hintergrundfarbe
+    $svg .= svgCircle('canvas-dc-small', 30.5, 15, 'svg-green dc-outline', 8, ['stroke' => '#ffffff', 'stroke-width' => 0.8]);   // Rand folgt der Hintergrundfarbe
     $svg .= svgIcon('shape-dc', 'dc', 2.5, 2.5, 24);
-    $svg .= svgIcon('shape-dc-small', 'dc', 25, 8, 14);
+    $svg .= svgIcon('shape-dc-small', 'dc', 23.5, 8, 14);
 
     // Werte auf den Leitungen
     $svg .= svgLabel('canvas-text-dc',       'text-dc',       18, 42, 16, 'svg-green', stText($st, 'text-dc'));
-    $svg .= svgLabel('canvas-text-dc-small', 'text-dc-small', 24, 27, 16, 'svg-green', stText($st, 'text-dc-small'));
+    $svg .= svgLabel('canvas-text-dc-small', 'text-dc-small', 22.5, 27, 16, 'svg-green', stText($st, 'text-dc-small'));
     return svgTag('g', ['id' => 'DcContainer'], $svg);
 }
 
+/** Farbklasse der Füllung nach Ladestand: unter 25 % orange, 25 bis 50 % gelb, darüber grün (Klassen aus index.css). */
+function batteryLevelClass(int $soc): string
+{
+    return $soc < 25 ? 'svg-orange' : ($soc <= 50 ? 'svg-yellow' : 'svg-green');
+}
+
+/** Füllstand der Batterie: Position und Höhe der Füllung (Attribute des Rechtecks battery-level). */
+function batteryLevelAttrs(int $soc): array
+{
+    $soc    = max(0, min(100, $soc));
+    $bottom = BATTERY_CENTER[1] + BATTERY_LEVEL_BOTTOM;
+    $height = BATTERY_LEVEL_HEIGHT * $soc / 100;
+    return ['y' => round($bottom - $height, 2), 'height' => round($height, 2)];
+}
+
+/** Weißer Text im Stil der Grafik (id, Position, Größe, Ausrichtung); $text muss HTML-sicher sein. */
+function svgText(string $id, float $x, float $y, float $size, string $text, string $anchor = 'start', string $weight = 'normal', string $fill = '#ffffff'): string
+{
+    return svgTag('text', [
+        'fill' => $fill, 'font-family' => 'Roboto, Verdana', 'font-size' => $size, 'font-weight' => $weight,
+        'id' => $id, 'text-anchor' => $anchor, 'x' => $x, 'y' => $y,
+    ], $text);
+}
+
+/**
+ * Batterie oben in der Mitte, senkrecht über dem Wechselrichter (r = 10,2, gleich groß wie der Netz-Kreis). Im Kreis steht eine
+ * Füllstandsanzeige: eine stehende Batterie, deren Füllung mit dem Ladestand steigt, daneben eine Skala (analoges Panel) mit
+ * der Reserve-Marke. Die Füllung ist farbig (unter 25 % orange, 25 bis 50 % gelb, darüber grün). Rechts davon Ladestand
+ * (größer), Zyklen und Kapazität (klein). Auf der Leitung zum Wechselrichter liegen untereinander Restlaufzeit und Leistung
+ * als gleich große Pillen, darunter bleibt die kleine Pfeilspitze sichtbar.
+ */
 function buildBatteryContainer(array $st): string
 {
-    $svg  = svgPolyline('line-battery', stClass($st, 'line-battery'), '15,85 15,55 50,55');
-    $svg .= svgCircle('canvas-battery', 15, 85, stClass($st, 'canvas-battery'));
-    $svg .= svgTag('text', [
-        'fill' => '#ffffff', 'font-family' => 'Roboto, Verdana', 'font-size' => 3.5,
-        'id' => 'text-battery-cap', 'text-anchor' => 'middle', 'x' => 15, 'y' => 96,
-    ], stText($st, 'text-battery-cap'));
-    $svg .= svgIcon('shape-battery', 'battery', 2.5, 72.5, 25);
-    $svg .= svgLabel('canvas-text-battery',        'text-battery',        18, 52, 16, stClass($st, 'canvas-text-battery'), stText($st, 'text-battery'));
-    $svg .= svgLabel('canvas-text-battery-soc',    'text-battery-soc',    20, 72, 26, 'svg-grey', stText($st, 'text-battery-soc'));
-    $svg .= svgLabel('canvas-text-battery-cycles', 'text-battery-cycles', 20, 80, 26, 'svg-grey', stText($st, 'text-battery-cycles'));
-    $svg .= svgLabel('canvas-text-battery-time',   'text-battery-time',   20, 88, 26, stClass($st, 'canvas-text-battery-time'), stText($st, 'text-battery-time'));
-    $svg .= svgIndicator('battery', 10, 58, $st);
+    list($cx, $cy) = BATTERY_CENTER;
+    $k      = BATTERY_SCALE;                                   // alle Maße sind für r = 14 entworfen
+    $bottom = $cy + BATTERY_LEVEL_BOTTOM;                      // Unterkante des Füllbereichs
+    $levelX = $cx - 9.1 * $k;                                  // Füllbereich: links
+    $scaleX = $cx - 1.2 * $k;                                  // Skala rechts neben der Batterie
+    $tickY  = function (float $percent) use ($bottom): float { return round($bottom - BATTERY_LEVEL_HEIGHT * $percent / 100, 2); };
+
+    // Leitung zum Wechselrichter (senkrecht) und Kreis
+    $svg  = svgPolyline('line-battery', stClass($st, 'line-battery'), sprintf('%s,%s %s,%s', $cx, $cy, INVERTER_CENTER[0], INVERTER_CENTER[1]));
+    $svg .= svgCircle('canvas-battery', $cx, $cy, stClass($st, 'canvas-battery'), BATTERY_R);
+
+    // Batterie: Klemme oben, Gehäuse als Rahmen, Füllung steigt von unten
+    $svg .= svgTag('rect', ['x' => $cx - 7.7 * $k, 'y' => $cy - 9.4 * $k, 'width' => 3.4 * $k, 'height' => 1.5 * $k, 'rx' => 0.4 * $k, 'fill' => '#ffffff']);
+    $svg .= svgTag('rect', [   // dunkles Feld (wie die grauen Pillen), damit die farbige Füllung auf jedem Kreis gut zu sehen ist
+        'class' => 'svg-grey', 'x' => $cx - 10 * $k, 'y' => $cy - 8 * $k, 'width' => 8 * $k, 'height' => 14 * $k, 'rx' => $k,
+        'stroke' => '#ffffff', 'stroke-width' => 0.8 * $k,
+    ]);
+    $svg .= svgTag('rect', attrsWithState($st, 'battery-level', [   // Füllung: Farbe nach Ladestand
+        'id' => 'battery-level', 'class' => stClass($st, 'battery-level', 'svg-green'), 'x' => $levelX, 'width' => 6.2 * $k, 'rx' => 0.4 * $k,
+    ] + batteryLevelAttrs(0)));
+
+    // Skala (analog): Hauptstriche bei 0, 50, 100 %, Nebenstriche bei 25 und 75 %, dunkle Marke bei der Reserve
+    foreach ([0 => 1.4, 25 => 0.9, 50 => 1.4, 75 => 0.9, 100 => 1.4] as $percent => $len) {
+        $y = $tickY($percent);
+        $svg .= svgTag('line', ['x1' => $scaleX, 'x2' => $scaleX + $len * $k, 'y1' => $y, 'y2' => $y, 'stroke' => '#ffffff', 'stroke-width' => 0.35 * $k]);
+    }
+    $y = $tickY(BATTERY_MIN_PERCENT);   // Reserve: kleines dunkles Dreieck an der Skala
+    $svg .= svgTag('polygon', ['class' => 'svg-grey', 'points' => sprintf(
+        '%s,%s %s,%s %s,%s', $scaleX - 0.2 * $k, $y, $scaleX + 1.9 * $k, round($y - 0.75 * $k, 2), $scaleX + 1.9 * $k, round($y + 0.75 * $k, 2)
+    )]);
+
+    // Zahlen rechts: Ladestand groß, darunter klein die Zyklen und die Kapazität (Wh)
+    $textX = $cx + 2.1 * $k;
+    $svg .= svgText('text-battery-soc',    $textX, $cy - 1.4 * $k, 3.1, stText($st, 'text-battery-soc'), 'start', '500');
+    $svg .= svgText('text-battery-cycles', $textX, $cy + 1.8 * $k, 1.8 * $k, stText($st, 'text-battery-cycles'));
+    $svg .= svgText('text-battery-cap',    $textX, $cy + 4.5 * $k, 1.8 * $k, stText($st, 'text-battery-cap'));
+
+    // Auf der Leitung zum Wechselrichter, untereinander: Restlaufzeit und Leistung als gleich große Pillen (16 x 6, wie die
+    // übrigen Wertpillen) und darunter die kleine Pfeilspitze. Die Zeit-Pille ragt unten über den Kreis hinaus.
+    // Farbe der Zeit-Pille wie bisher: orange beim Entladen, grün beim Laden. Der Text ist etwas kleiner, damit auch "~25h 20min" hineinpasst.
+    $svg .= svgLabel('canvas-text-battery-time', 'text-battery-time', $cx - 8, $cy + 5.5, 16, stClass($st, 'canvas-text-battery-time'), stText($st, 'text-battery-time'), 2.7);
+    $svg .= svgLabel('canvas-text-battery',      'text-battery',      $cx - 8, $cy + 12,  16, stClass($st, 'canvas-text-battery'),      stText($st, 'text-battery'));
+    $svg .= svgIndicator('battery', $cx, ($cy + 18 + INVERTER_CENTER[1] - 14) / 2, $st);   // mittig zwischen Leistungs-Pille und Wechselrichter
     return svgTag('g', ['id' => 'BatteryContainer'], $svg);
 }
 
 /**
- * Netz-Bereich oben rechts: kleinerer Kreis (2/3 der früheren Größe). Die Leitung führt von der Mitte
- * zuerst nach oben und dann nach rechts in den Kreis; Wert und Richtungspfeil liegen darauf.
+ * Netz-Bereich oben rechts: Kreis in der Größe des Batterie-Kreises, an der Mittelachse gespiegelt zur DC-Anbindung links:
+ * Die Leitung führt vom Kreis senkrecht nach unten und dann nach links in die Mitte des Wechselrichters. Die Pille liegt
+ * wie links auf dem waagrechten Stück (gleicher Abstand zur Ecke), der Richtungspfeil auf dem senkrechten Stück.
  */
 function buildGridContainer(array $st): string
 {
-    $r    = 14 * 2 / 3;     // Radius des Kreises (früher 14)
-    $icon = 25 * 2 / 3;     // Größe des Blitz-Icons (früher 25)
+    list($gx, $gy) = GRID_CENTER;
+    $r    = BATTERY_R;                 // gleich groß wie der Batterie-Kreis
+    $icon = 25 * BATTERY_SCALE;        // Größe des Blitz-Icons (bei r = 14: 25)
+    $mx   = INVERTER_CENTER[0];
 
-    $svg  = svgPolyline('line-grid', stClass($st, 'line-grid'), '85,15 50,15 50,45');
-    $svg .= svgCircle('canvas-grid', 85, 15, stClass($st, 'canvas-grid'), $r);
-    $svg .= svgLabel('canvas-text-grid', 'text-grid', 56, 12, 16, stClass($st, 'canvas-text-grid'), stText($st, 'text-grid'));
-    $svg .= svgIcon('shape-grid', 'grid', 85 - $icon / 2, 14.5 - $icon / 2, $icon);
-    $svg .= svgIndicator('grid', 45, 22, $st);
+    $svg  = svgPolyline('line-grid', stClass($st, 'line-grid'), "{$gx},{$gy} {$gx},45 {$mx},45");
+    $svg .= svgCircle('canvas-grid', $gx, $gy, stClass($st, 'canvas-grid'), $r);
+    // Spiegelbild der Pille links (x = 18 bei Ecke x = 15, Breite 16): 3 Einheiten vor der Ecke
+    $svg .= svgLabel('canvas-text-grid', 'text-grid', $gx - 3 - 16, 42, 16, stClass($st, 'canvas-text-grid'), stText($st, 'text-grid'));
+    $svg .= svgIcon('shape-grid', 'grid', $gx - $icon / 2, $gy - 0.5 - $icon / 2, $icon);
+    $svg .= svgIndicator('grid', $gx, ($gy + $r + 43.5) / 2, $st);   // mittig auf dem senkrechten Stück (zwischen Kreis und Ecke)
     return svgTag('g', ['id' => 'GridContainer'], $svg);
 }
 
@@ -556,15 +1000,139 @@ function buildRingedIcon(string $name, array $center, array $imageAttrs, ?string
     return $svg . ($busyStar ? buildRingStar($name, $center) : '');
 }
 
+/** Zahl unter einem Pfad im Sensor-JSON (z. B. ['temperature:0', 'tC']); null, wenn der Pfad fehlt oder kein Zahlenwert ist. */
+function sensorValue($data, array $path): ?float
+{
+    foreach ($path as $key) {
+        if (!is_array($data) || !isset($data[$key])) {
+            return null;
+        }
+        $data = $data[$key];
+    }
+    return is_numeric($data) ? (float)$data : null;
+}
+
+/**
+ * Messwerte aus den Sensordaten (JSON der Datei SHELLY_SENSOR_DATA, Shelly H&T). Fehlende, leere oder ungültige Daten
+ * ergeben null-Werte, es gibt weder Fehler noch Warnungen.
+ *
+ * @return array{temp: ?float, hum: ?float, bat: ?int, time: ?int}
+ */
+function parseSensorData(?string $json): array
+{
+    $data = ($json === null || $json === '') ? null : json_decode($json, true);
+    $bat  = sensorValue($data, ['devicepower:0', 'battery', 'percent']);
+    $time = sensorValue($data, ['sys', 'unixtime']);
+    return [
+        'temp' => sensorValue($data, ['temperature:0', 'tC']),
+        'hum'  => sensorValue($data, ['humidity:0', 'rh']),
+        'bat'  => $bat === null ? null : (int)round($bat),
+        'time' => $time === null ? null : (int)$time,
+    ];
+}
+
+/**
+ * Anzeigezustand der Sensor-Karte am Haus (Texte, Füllstand und Farbe der Batterie) als Grafik-Zustand (id => Angaben):
+ * eine Quelle für den ersten Seitenaufbau und die XHR-Aktualisierung. Fehlende Werte erscheinen als Striche.
+ */
+function sensorCardState(array $v): array
+{
+    $low   = $v['bat'] !== null && $v['bat'] <= SENSOR_BATTERY_LOW;
+    $color = $low ? '#F29000' : '#ffffff';                                   // orange wie .svg-orange
+    $level = $v['bat'] === null ? 0 : max(0, min(100, $v['bat']));
+    return [
+        'text-sensor-home-temp' => ['text' => $v['temp'] === null ? '– °C' : (round($v['temp'], 1) + 0) . '°C'],   // + 0: kein "-0"
+        'text-sensor-home-hum'  => ['text' => $v['hum'] === null ? '– %' : round($v['hum']) . '%'],
+        'text-sensor-home-bat'  => ['text' => $v['bat'] === null ? '– %' : $v['bat'] . '%', 'attrs' => ['fill' => $color, 'font-weight' => $low ? 'bold' : 'normal']],
+        'sensor-home-bat-glyph' => ['attrs' => ['color' => $color]],
+        'sensor-home-bat-level' => ['attrs' => ['width' => round(SENSOR_BAT_INNER * $level / 100, 2)]],
+    ];
+}
+
+/**
+ * Sensor-Karte am Haus (blau wie die übrigen Sensorwerte): Temperatur groß, darunter Luftfeuchte und Batterie mit Prozentzahl.
+ * Bei niedrigem Batteriestand (bis SENSOR_BATTERY_LOW) werden Symbol und Zahl orange (Zahl fett). Fehlen die Sensordaten, zeigt die Karte
+ * Striche statt Fehler. Ohne SHELLY_SENSOR_DATA entfällt sie. Aktualisierung per XHR über die Schlüssel aus sensorCardState().
+ */
+function buildSensorData(?string $sensor): string
+{
+    if (SHELLY_SENSOR_DATA === '') {
+        return '';
+    }
+    $cs = sensorCardState(parseSensorData($sensor));
+    list($x, $y) = SENSOR_CARD_POS;
+    $glyphColor  = $cs['sensor-home-bat-glyph']['attrs']['color'];
+
+    // Maße relativ zur linken oberen Ecke. Zeilenmitten: yc1/yc2; die Symbole sind auf die Mitte der Ziffern ihrer Zeile
+    // ausgerichtet (Ziffernhöhe der Schrift = 0,72 em, also liegt die Mitte 0,36 em über der Grundlinie).
+    $yc1 = 3.8;
+    $yc2 = 8.35;
+    $cx  = SENSOR_CARD_W / 2;
+    $svg = svgTag('rect', ['id' => 'sensor-home-card', 'class' => 'svg-blue', 'x' => $x, 'y' => $y, 'width' => SENSOR_CARD_W, 'height' => SENSOR_CARD_H, 'rx' => 2.6]);
+
+    // Zeile 1: Temperatur groß und mittig über der Zeile 2, links das Thermometer (Höhe 3,28, Mitte = yc1)
+    $svg .= svgTag('rect', ['x' => $x + 2.57, 'y' => $y + $yc1 - 1.64, 'width' => 0.9, 'height' => 2.7, 'rx' => 0.45, 'fill' => '#ffffff']);
+    $svg .= svgTag('circle', ['cx' => $x + 3.02, 'cy' => $y + $yc1 + 0.86, 'r' => 0.82, 'fill' => '#ffffff']);
+    $svg .= svgText('text-sensor-home-temp', $x + $cx, $y + $yc1 + 0.36 * 3.7, 3.7, $cs['text-sensor-home-temp']['text'], 'middle', '500');
+
+    // Zeile 2: links Tropfen und Luftfeuchte, rechts Batterie-Symbol und Batteriestand. Die Zahlen stehen mittig in Feldern,
+    // die für "100%" bemessen sind (5,2); die Zeile liegt symmetrisch zur Kartenmitte und hat überall mindestens 2 Einheiten Rand.
+    $dropScale = 0.78;   // Tropfen: Pfad von y = -1.5 bis 2.1, Mitte bei 0.3
+    $svg .= svgTag('path', [
+        'transform' => sprintf('translate(%s %s) scale(%s)', $x + 3.02, $y + $yc2 - 0.3 * $dropScale, $dropScale), 'fill' => '#ffffff',
+        'd' => 'M0,-1.5 C0.9,-0.4 1.3,0.3 1.3,0.8 A1.3,1.3 0 0 1 -1.3,0.8 C-1.3,0.3 -0.9,-0.4 0,-1.5 Z',
+    ]);
+    $baseline2 = $y + $yc2 + 0.36 * 2.1;
+    $svg .= svgText('text-sensor-home-hum', $x + 7.14, $baseline2, 2.1, $cs['text-sensor-home-hum']['text'], 'middle');
+
+    $bx = $x + 11.35;       // Batterie-Symbol (Körper 3,1 x 1,8, Pol 0,35): Farbe über "color" an der Gruppe (currentColor), Füllstand über die Breite
+    $by = $y + $yc2 - 0.9;
+    $glyph  = svgTag('rect', ['x' => $bx, 'y' => $by, 'width' => 3.1, 'height' => 1.8, 'rx' => 0.35, 'fill' => 'none', 'stroke' => 'currentColor', 'stroke-width' => 0.28]);
+    $glyph .= svgTag('rect', ['x' => $bx + 3.1, 'y' => $by + 0.5, 'width' => 0.35, 'height' => 0.8, 'fill' => 'currentColor']);
+    $glyph .= svgTag('rect', ['id' => 'sensor-home-bat-level', 'x' => $bx + 0.4, 'y' => $by + 0.4, 'width' => $cs['sensor-home-bat-level']['attrs']['width'], 'height' => 1.0, 'rx' => 0.15, 'fill' => 'currentColor']);
+    $svg .= svgTag('g', ['id' => 'sensor-home-bat-glyph', 'color' => $glyphColor], $glyph);
+    $svg .= svgText('text-sensor-home-bat', $x + 17.9, $baseline2, 2.1, $cs['text-sensor-home-bat']['text'], 'middle', $cs['text-sensor-home-bat']['attrs']['font-weight'], $glyphColor);
+
+    return svgTag('g', ['id' => 'homesensor'], $svg);
+}
+
+/**
+ * Temperatur aus den Sensordaten (JSON der Datei SHELLY_SENSOR_DATA) als Text, z. B. "21.3°C".
+ * '– °C', wenn die Daten fehlen oder die Temperatur nicht enthalten ist.
+ */
+function sensorTempText(?string $sensor): string
+{
+    $data = $sensor === null ? null : json_decode($sensor, true);
+    $temp = is_array($data) ? ($data['temperature:0']['tC'] ?? null) : null;
+    return is_numeric($temp) ? round((float)$temp, 1) . '°C' : '– °C';
+}
+
+/**
+ * Temperatur an der Sauna: blaue Pille (wie die Sensorwerte am Haus) am oberen rechten Rand des Sauna-Symbols.
+ * Die Pille gehört zur Sauna und erscheint nur, wenn SHELLY_SAUNA_URL und SHELLY_SENSOR_DATA gesetzt sind.
+ * Aktualisierung per XHR über den Schlüssel 'text-sensor-sauna-temp' (siehe Datenabruf unten).
+ */
+function buildSaunaTemperature(?string $sensor): string
+{
+    if (SHELLY_SAUNA_URL === '' || SHELLY_SENSOR_DATA === '') {
+        return '';
+    }
+    $pill = svgLabel(
+        'sensor-sauna-temp', 'text-sensor-sauna-temp', SAUNA_POS[0] + 12, SAUNA_POS[1] - 0.5, 12, 'svg-blue', sensorTempText($sensor), 2.5
+    );
+    return svgTag('g', ['id' => 'saunasensor'], $pill);
+}
+
 /**
  * @param int   $specialCount Anzahl der Zusatzwerte (Texte stehen im Zustand)
  * @param array $switches     je Kreis-Nummer (03 TV, 04 Drucker): 'enabled' = Kreis hat in $home_specials eine AIN, also Schaltfunktion
  * @param ?bool $lampOn       Zustand der Shelly-Lampe nur für die erste Darstellung
  *                            (null = unbekannt, wird als "aus" gezeigt)
  */
-function buildHomeContainer(array $st, int $specialCount, ?bool $lampOn, array $switches = []): string
+function buildHomeContainer(array $st, int $specialCount, ?bool $lampOn, ?string $sauna, array $switches = []): string
 {
-    $svg  = svgPolyline('line-home', 'svg-orange-stroke', '85,85 85,55 50,55');
+    // Leitung senkrecht vom Wechselrichter zum Haus; sichtbar bleibt das kurze Stück zwischen den beiden Kreisen
+    $svg  = svgPolyline('line-home', 'svg-orange-stroke', sprintf('%s,%s %s,%s', HOME_CENTER[0], HOME_CENTER[1], INVERTER_CENTER[0], INVERTER_CENTER[1]));
 
     // Dünne grüne Verbindungen: nur waagrecht, vom Ring bis zur Mitte des Haus-Kreises
     // (liegen unter Haus-Kreis und Ringen, sichtbar bleibt das Stück dazwischen)
@@ -577,14 +1145,30 @@ function buildHomeContainer(array $st, int $specialCount, ?bool $lampOn, array $
         );
     }
 
-    $svg .= svgCircle('canvas-home', 85, 85, 'svg-green');
-    $svg .= svgLabel('canvas-text-home', 'text-home', 66, 52, 16, 'svg-orange-fill', stText($st, 'text-home'));
-    $svg .= svgIcon('shape-home', 'home', 72.5, 72, 25);
+    // Leitung vom Haus zur Pumpe (dünn und grün wie bei Lampe, TV und Drucker): waagrecht bis zur Mitte des Pumpen-Symbols
+    $svg .= svgPolyline(
+        'line-home-special-device-02', 'svg-green-stroke',
+        sprintf('%s,%s %s,%s', HOME_CENTER[0], CONNECTOR_Y, PUMP_POS[0] + 4.5, CONNECTOR_Y), HOME_LINE_WIDTH
+    );
+    // Sauna (nur mit SHELLY_SAUNA_URL): Leitung vom Symbol links erst nach unten, dann waagrecht zum Haus; die Pille mit dem
+    // Verbrauch liegt auf der Leitung
+    if (SHELLY_SAUNA_URL !== '') {
+        $saunaX = SAUNA_POS[0] + 7.5;
+        $svg .= svgPolyline(
+            'line-home-sauna', 'svg-green-stroke',
+            sprintf('%s,%s %s,%s %s,%s', $saunaX, SAUNA_POS[1] + 7.5, $saunaX, CONNECTOR_Y, HOME_CENTER[0], CONNECTOR_Y), HOME_LINE_WIDTH
+        );
+    }
+
+    $gapTop = INVERTER_CENTER[1] + 14;   // Unterkante des Wechselrichter-Kreises = Beginn des sichtbaren Leitungsstücks
+    $svg .= svgCircle('canvas-home', HOME_CENTER[0], HOME_CENTER[1], 'svg-green');
+    $svg .= svgLabel('canvas-text-home', 'text-home', HOME_CENTER[0] + 4.5, $gapTop + 0.5, 18, 'svg-orange-fill', stText($st, 'text-home'));
+    $svg .= svgIcon('shape-home', 'home', HOME_CENTER[0] - 12.5, 72, 25);
 
     // Gerätesymbole ohne Ring
     $deviceImages = [
-        ['pics/pic_boiler.svg', 92, 53, 'image-special-device-01'],   // Boiler: wird bei Zwangs-aus ausgegraut (icon-off)
-        ['pics/pic_pumpe.svg',  90, 66, 'image-special-device-02'],   // Pumpe: grün bei Verbrauch, grau bei 0 W
+        ['pics/pic_boiler.svg', 92, 53 + CONSUMER_DY, 'image-special-device-01'],   // Boiler: wird bei Zwangs-aus ausgegraut (icon-off)
+        ['pics/pic_pumpe.svg',  PUMP_POS[0], PUMP_POS[1], 'image-special-device-02'],   // Pumpe: grün bei Verbrauch, grau bei 0 W
     ];
     foreach ($deviceImages as list($href, $x, $y, $id)) {
         $svg .= svgTag('image', attrsWithState($st, $id, ['id' => $id, 'class' => 'dev-icon', 'href' => $href, 'x' => $x, 'y' => $y]));
@@ -616,9 +1200,16 @@ function buildHomeContainer(array $st, int $specialCount, ?bool $lampOn, array $
         ] + iconAttrs(!$lampOn), 'clickLamp();');
     }
 
+    // Sauna-Symbol (links vom Haus, auf Höhe des Boilers; grau bei 0 W) und Pille mit dem Verbrauch auf der Leitung
+    // ('– W', solange der Shelly nicht erreichbar ist)
+    if (SHELLY_SAUNA_URL !== '') {
+        $svg .= svgTag('image', ['id' => 'image-sauna', 'class' => 'dev-icon', 'href' => 'pics/pic_sauna.svg', 'x' => SAUNA_POS[0], 'y' => SAUNA_POS[1]] + saunaIconAttrs($sauna));
+        $svg .= svgLabel('canvas-text-home-sauna', 'text-home-sauna', SAUNA_POS[0] + 12, CONNECTOR_Y - 3, 20, 'svg-grey', h($sauna ?? '– W'), 2.5);
+    }
+
     // Zusatzwerte links (erste 3) und rechts (ab dem 4.)
     for ($i = 0; $i < $specialCount; $i++) {
-        $x = $i < 3 ? 61 : 85;
+        $x = $i < 3 ? HOME_CENTER[0] - 24 : HOME_CENTER[0];   // folgt der Lage des Hauses
         $y = 72 + (($i < 3 ? $i : $i - 3) * 8);
         $svg .= svgLabel("canvas-text-home-special_{$i}", "text-home-special-{$i}", $x, $y, 20, 'svg-grey', stText($st, "text-home-special-{$i}"), 2.5);
     }
@@ -642,7 +1233,7 @@ function buildHomeContainer(array $st, int $specialCount, ?bool $lampOn, array $
         $svg .= buildBoilerControl($st);
     }
 
-    $svg .= svgIndicator('home', 80, 58, $st);
+    $svg .= svgIndicator('home', HOME_CENTER[0], $gapTop + 3.5, $st);   // Pfeil nach unten, mittig auf dem Leitungsstück
     return svgTag('g', ['id' => 'homeContainer'], $svg);
 }
 
@@ -707,7 +1298,7 @@ function buildBoilerControl(array $st): string
 }
 
 /** Gesamtbild: Wechselrichter in der Mitte, DC/Batterie/Netz/Haus außen. */
-function buildInverterPicture(array $p, array $st, ?bool $lampOn): string
+function buildInverterPicture(array $p, array $st, ?bool $lampOn, ?string $sauna, ?string $sensor): string
 {
     // Filter für Symbole: icon-off = ausgegraut (Boiler bei Zwangs-aus, Geräte bei 0 W, Lampe aus).
     // Aktive Symbole bleiben unverändert: die Plaketten in pics/*.svg sind bereits grün.
@@ -715,9 +1306,11 @@ function buildInverterPicture(array $p, array $st, ?bool $lampOn): string
     $svg .= buildDcContainer($st);
     $svg .= buildBatteryContainer($st);
     $svg .= buildGridContainer($st);
-    $svg .= buildHomeContainer($st, count($p['specials']), $lampOn, $p['switches']);
-    $svg .= svgCircle('canvas-inverter', 50, 50, 'svg-green');
-    $svg .= svgIcon('shape-inverter', 'inverter', 37.5, 37.5, 25);
+    $svg .= buildHomeContainer($st, count($p['specials']), $lampOn, $sauna, $p['switches']);
+    $svg .= svgCircle('canvas-inverter', INVERTER_CENTER[0], INVERTER_CENTER[1], 'svg-green');
+    $svg .= svgIcon('shape-inverter', 'inverter', INVERTER_CENTER[0] - 12.5, INVERTER_CENTER[1] - 12.5, 25);
+    $svg .= buildSensorData($sensor);
+    $svg .= buildSaunaTemperature($sensor);
 
     $root = '<svg _ngcontent-c4="" class="mainsvg" height="75%" id="liveSVG" viewBox="0 0 110 100" width="100%">'
           . $svg . '</svg>';
@@ -933,13 +1526,31 @@ function fetchLampState(string $url): ?bool
     if ($url === '') {
         return null;
     }
-    $context = stream_context_create(['http' => ['timeout' => 1]]);
-    $payload = @file_get_contents($url, false, $context);
-    if ($payload === false) {
+    $payload = httpGet($url, 1.0, false, true, 'shelly-lampe');
+    if ($payload === null) {
         return null;
     }
     $data = json_decode($payload, true);
     return isset($data['switch:0']['output']) ? (bool)$data['switch:0']['output'] : null;
+}
+
+function fetchSaunaState(string $url): ?string
+{
+    if ($url === '') {
+        return null;
+    }
+    $payload = httpGet($url, 1.0, false, true, 'shelly-sauna');
+    if ($payload === null) {
+        return null;
+    }
+    $data = json_decode($payload, true);
+    $power = is_array($data) ? ($data['total_aprt_power'] ?? null) : null;
+    return is_numeric($power) ? (round((float)$power, 2) . ' W') : null;
+}
+
+function fetchSensorData(string $path): ?string
+{
+    return readFileOrNull($path);   // null, wenn nicht konfiguriert, fehlend oder nicht lesbar
 }
 
 // --- FRITZ!Box-Steckdose (Boiler Zwangs-aus / Zwangs-an) --------------------------------
@@ -955,33 +1566,30 @@ function fritzConfig(): ?array
     if (!is_readable($file)) {
         return null;
     }
-    require $file;   // setzt die $fritz_*-Variablen lokal in dieser Funktion
+    $GLOBALS['lenient_errors'] = true;   // Warnungen in der Konfiguration nur protokollieren
+    require $file;                       // setzt die $fritz_*-Variablen lokal in dieser Funktion
+    $GLOBALS['lenient_errors'] = false;
     return [
-        'url'        => $fritz_url ?? '',
-        'user'       => $fritz_user ?? '',
-        'password'   => $fritz_password ?? '',
-        'ain'        => $fritz_ain ?? '',
-        'verify_ssl' => $fritz_verify_ssl ?? false,
-        'timeout'    => $fritz_timeout ?? 5,
+        'url'        => (string)($fritz_url ?? ''),
+        'user'       => (string)($fritz_user ?? ''),
+        'password'   => (string)($fritz_password ?? ''),
+        'ain'        => (string)($fritz_ain ?? ''),
+        'verify_ssl' => !empty($fritz_verify_ssl),
+        'timeout'    => (float)($fritz_timeout ?? 5),
     ];
 }
 
 /** HTTP-GET mit Zeitlimit; liefert den Antworttext oder null bei Fehler. */
 function fritzGet(string $url, array $c): ?string
 {
-    $context = stream_context_create([
-        'http' => ['timeout' => $c['timeout'], 'ignore_errors' => true],
-        'ssl'  => ['verify_peer' => (bool)$c['verify_ssl'], 'verify_peer_name' => (bool)$c['verify_ssl']],
-    ]);
-    $body = @file_get_contents($url, false, $context);
-    return $body === false ? null : $body;
+    return httpGet($url, (float)$c['timeout'], (bool)$c['verify_ssl'], false, 'fritzbox');
 }
 
 /** Liest SID und Challenge aus der XML-Antwort von login_sid.lua. */
 function fritzParseSession(?string $xmlText): ?array
 {
-    $xml = $xmlText === null ? false : @simplexml_load_string($xmlText);
-    if ($xml === false) {
+    $xml = parseXml($xmlText);
+    if ($xml === null) {
         return null;
     }
     return ['sid' => (string)$xml->SID, 'challenge' => (string)$xml->Challenge];
@@ -992,9 +1600,14 @@ function fritzResponse(string $challenge, string $password): string
 {
     if (strpos($challenge, '2$') === 0) {
         // PBKDF2: "2$<Iterationen1>$<Salt1>$<Iterationen2>$<Salt2>"
-        list(, $iter1, $salt1, $iter2, $salt2) = explode('$', $challenge);
-        $hash1 = hash_pbkdf2('sha256', $password, hex2bin($salt1), (int)$iter1, 0, true);
-        $hash2 = hash_pbkdf2('sha256', $hash1, hex2bin($salt2), (int)$iter2, 0, true);
+        $parts = explode('$', $challenge);
+        if (count($parts) !== 5 || (int)$parts[1] < 1 || (int)$parts[3] < 1
+            || !ctype_xdigit($parts[2]) || !ctype_xdigit($parts[4]) || strlen($parts[2]) % 2 !== 0 || strlen($parts[4]) % 2 !== 0) {
+            throw new RuntimeException('Die Challenge der FRITZ!Box hat ein unerwartetes Format');
+        }
+        list(, $iter1, $salt1, $iter2, $salt2) = $parts;
+        $hash1 = hash_pbkdf2('sha256', $password, (string)hex2bin($salt1), max(1, (int)$iter1), 0, true);
+        $hash2 = hash_pbkdf2('sha256', $hash1, (string)hex2bin($salt2), max(1, (int)$iter2), 0, true);
         return $salt2 . '$' . bin2hex($hash2);
     }
     // Älteres Verfahren: MD5 über "<Challenge>-<Kennwort>" in UTF-16LE
@@ -1002,6 +1615,9 @@ function fritzResponse(string $challenge, string $password): string
     $utf16 = function_exists('mb_convert_encoding')
         ? mb_convert_encoding($text, 'UTF-16LE', 'UTF-8')
         : iconv('UTF-8', 'UTF-16LE', $text);
+    if ($utf16 === false) {
+        throw new RuntimeException('Das Kennwort konnte nicht umgewandelt werden');
+    }
     return $challenge . '-' . md5($utf16);
 }
 
@@ -1014,7 +1630,12 @@ function fritzLogin(array $c): ?string
     if ($session === null || $session['challenge'] === '') {
         return null;
     }
-    $response = fritzResponse($session['challenge'], $c['password']);
+    try {
+        $response = fritzResponse($session['challenge'], $c['password']);
+    } catch (Throwable $e) {
+        logOnce('fritz-challenge', 'FRITZ!Box-Anmeldung nicht möglich: ' . $e->getMessage());
+        return null;
+    }
     $session  = fritzParseSession(fritzGet(
         $c['url'] . '/login_sid.lua?version=2&username=' . rawurlencode($c['user']) . '&response=' . rawurlencode($response),
         $c
@@ -1069,30 +1690,46 @@ function saveSwitchState(string $ain, string $state): bool
 {
     $file = switchStateFile($ain);
     $tmp  = $file . '.' . getmypid();
-    if (@file_put_contents($tmp, $state, LOCK_EX) === false) {
+    try {
+        if (file_put_contents($tmp, $state, LOCK_EX) === false) {
+            return false;
+        }
+        if (!rename($tmp, $file)) {
+            unlink($tmp);
+            return false;
+        }
+        return true;
+    } catch (Throwable $e) {
+        logOnce('schaltzustand', 'Schaltzustand konnte nicht gespeichert werden: ' . $e->getMessage());
+        try {
+            if (is_file($tmp)) {
+                unlink($tmp);
+            }
+        } catch (Throwable $ignored) {
+            // Aufräumen ist nicht kritisch
+        }
         return false;
     }
-    if (!@rename($tmp, $file)) {
-        @unlink($tmp);
-        return false;
-    }
-    return true;
 }
 
 /**
  * Zuletzt geschalteter Zustand für die Anzeige: true = an, false = aus. Null, wenn nichts gemerkt ist oder die
  * Messdaten (XML) seither neu geschrieben wurden; dann gilt wieder der gemessene Verbrauch.
  */
-function readSwitchState(string $ain, $dataMtime): ?bool
+function readSwitchState(string $ain, ?int $dataMtime): ?bool
 {
-    $file = switchStateFile($ain);
-    if ($ain === '' || !is_readable($file)) {
+    if ($ain === '') {
         return null;
     }
-    if ($dataMtime && @filemtime($file) < $dataMtime) {
+    $file  = switchStateFile($ain);
+    $mtime = getFileMtime($file);
+    if ($mtime === null) {
+        return null;
+    }
+    if ($dataMtime !== null && $mtime < $dataMtime) {
         return null;   // neuere Messdaten zeigen den tatsächlichen Zustand
     }
-    $state = trim((string)@file_get_contents($file));
+    $state = trim((string)readFileOrNull($file));
     return $state === 'on' ? true : ($state === 'off' ? false : null);
 }
 
@@ -1141,14 +1778,13 @@ function handleSwitchRequest(string $state, string $device, array $cfg): void
 
 function renderNavigation(array $cfg, bool $showCharts, string $standText): string
 {
-    $host = $_SERVER['HTTP_HOST'] ?? '';
-    $self = $_SERVER['SCRIPT_NAME'] ?? 'index.php';
+    $self = $_SERVER['SCRIPT_NAME'] ?? 'index.php';   // vom Server bestimmt, nicht aus der Anfrage
 
     $items = NAV_ITEMS;
     if ($cfg['use_webcam']) {
-        $items[] = ['label' => 'Webcams', 'href' => "https://{$host}/reo_live.php", 'icon' => 'pics/icon_cams.svg'];
+        $items[] = ['label' => 'Webcams', 'href' => '/reo_live.php', 'icon' => 'pics/icon_cams.svg'];   // Adressen ohne Host: gleiche Seite, gleiches Schema
     }
-    $items[] = ['label' => 'Links', 'href' => "https://{$host}/index_links.php", 'icon' => 'pics/icon_links.svg'];
+    $items[] = ['label' => 'Links', 'href' => '/index_links.php', 'icon' => 'pics/icon_links.svg'];
     $items[] = $showCharts
         ? ['label' => 'Zurück', 'href' => $self,              'icon' => 'pics/icon_back.svg']
         : ['label' => 'Charts', 'href' => $self . '?charts=yes', 'icon' => 'pics/icon_charts.svg'];
@@ -1260,7 +1896,7 @@ function collectPictureParams(array $cfg, ?array $inverter, ?array $smart, array
         $ain = specialAin($cfg, $nr);
         $switches[$nr] = [
             'enabled' => $ain !== '',
-            'on'      => $ain !== '' ? readSwitchState($ain, @filemtime($cfg['datafile'])) : null,   // zuletzt geschaltet (oder null)
+            'on'      => $ain !== '' ? readSwitchState($ain, getFileMtime($cfg['datafile'])) : null,   // zuletzt geschaltet (oder null)
         ];
     }
     return [
@@ -1297,9 +1933,9 @@ function describeSpecialMapping(array $special): array
     return $rows;
 }
 
-function renderPicture(array $params, ?bool $lampOn): string
+function renderPicture(array $params, ?bool $lampOn, ?string $sauna, ?string $sensor): string
 {
-    return buildInverterPicture($params, buildPictureState($params), $lampOn) . '<br><br>';
+    return buildInverterPicture($params, buildPictureState($params), $lampOn, $sauna, $sensor) . '<br><br>';
 }
 
 ########################################################################################
@@ -1319,10 +1955,7 @@ $showPicture = !$showCharts;
 $inverter = $cfg['use_inverter']    ? loadInverter($cfg['inverter_data'], $errors) : null;
 $smart    = $cfg['use_smart_meter'] ? loadSmartMeter($cfg, $errors)                : null;
 
-$deviceXml = null;
-if (is_readable($cfg['datafile'])) {
-    $deviceXml = @simplexml_load_file($cfg['datafile']) ?: null;
-}
+$deviceXml = parseXml(readFileOrNull($cfg['datafile'])) ?: null;   // ?: null: auch ein leeres <devicelist/> gilt als "nicht lesbar"
 if ($deviceXml === null) {
     $errors[] = 'Gerätedaten nicht lesbar: ' . $cfg['datafile'];
 }
@@ -1350,6 +1983,8 @@ foreach (['temps', 'power', 'consumption', 'details'] as $key) {
 
 // --- XHR-Endpunkt: nur die Zahlenwerte der Grafik als JSON ---------------------------
 $pictureParams = collectPictureParams($cfg, $inverter, $smart, $devices);
+$shelly_params = fetchSaunaState(SHELLY_SAUNA_URL);
+$shelly_sensor = fetchSensorData(SHELLY_SENSOR_DATA);
 
 if (($_GET['data'] ?? '') === 'picture') {
     header('Cache-Control: no-store');
@@ -1362,6 +1997,18 @@ if (($_GET['data'] ?? '') === 'picture') {
     header('Content-Type: application/json; charset=utf-8');
     $state = buildPictureState($pictureParams);
     $state['stand-time'] = ['text' => standText()];   // Uhrzeit oben rechts, bei jeder Antwort aktualisiert
+    if (SHELLY_SAUNA_URL !== '') {
+        $state['text-home-sauna'] = ['text' => $shelly_params ?? '– W'];   // Sauna-Verbrauch ('– W', wenn der Shelly nicht antwortet)
+        $state['image-sauna']     = ['attrs' => saunaIconAttrs($shelly_params)];   // Symbol grau bei 0 W
+    }
+    if (SHELLY_SENSOR_DATA !== '') {
+        $sensorValues = parseSensorData($shelly_sensor);   // fehlende oder ungültige Daten ergeben null-Werte (Striche in der Karte)
+        $state += sensorCardState($sensorValues);          // Sensor-Karte am Haus: Texte, Füllstand und Farbe der Batterie
+        $state['sensor-home'] = $sensorValues;             // Rohwerte (temp, hum, bat, time) wie bisher
+    }
+    if (SHELLY_SAUNA_URL !== '' && SHELLY_SENSOR_DATA !== '') {
+        $state['text-sensor-sauna-temp'] = ['text' => sensorTempText($shelly_sensor)];   // Temperatur an der Sauna
+    }
     if (isset($_GET['debug'])) {                      // Prüfhilfe: index.php?data=picture&debug=1
         $state['_zuordnung'] = describeSpecialMapping($pictureParams['special']);
     }
@@ -1370,7 +2017,7 @@ if (($_GET['data'] ?? '') === 'picture') {
 }
 
 // --- Vollseite (wird nur einmal geladen) ----------------------------------------------
-$modified = is_readable($cfg['datafile']) ? filemtime($cfg['datafile']) : false;
+$modified = getFileMtime($cfg['datafile']);
 $readAt   = 'Ausgelesen am: ' . ($modified ? date('d.m.Y H:i:s.', $modified) : 'unbekannt');   // steht im Detailbereich
 
 $body = renderNavigation($cfg, $showCharts, standText());
@@ -1381,7 +2028,7 @@ foreach ($errors as $error) {
 // Energiefluss-Grafik (nicht in der Chart-Ansicht); Werte werden per XHR aktualisiert
 $pollPicture = $showPicture && $pictureParams !== null;
 if ($showPicture && $pictureParams !== null) {
-    $body .= renderPicture($pictureParams, fetchLampState(SHELLY_STATUS_URL));
+    $body .= renderPicture($pictureParams, fetchLampState(SHELLY_STATUS_URL), $shelly_params, $shelly_sensor);
 }
 
 // Detailbereich
@@ -1410,12 +2057,20 @@ if ($showCharts) {
 ## 8. Ausgabe
 ########################################################################################
 header('Content-Type: text/html; charset=utf-8');
+header('Cache-Control: no-cache, no-store, must-revalidate');   // die Seite wird nie aus dem Cache gezeigt, damit sie immer die aktuellen Versionen von index.js/index.css einbindet
+header('Pragma: no-cache');
+header('Expires: 0');
+$nonce = base64_encode(random_bytes(16));   // Nonce der Inline-Skripte (je Aufruf neu)
+sendPageSecurityHeaders($body, $nonce);
 $dataUrl = ($_SERVER['SCRIPT_NAME'] ?? 'index.php') . '?data=picture';
 ?>
+<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<script>
+<title>Energie-Dashboard</title>
+<meta name="viewport" content="<?= h(VIEWPORT_CONTENT) ?>">
+<script nonce="<?= h($nonce) ?>">
 // Manuell gewählten Modus sofort setzen (vor dem ersten Zeichnen, kein Aufblitzen); ohne Wahl gilt die Browser-Einstellung
 try {
     var savedTheme = localStorage.getItem('theme');
@@ -1424,7 +2079,7 @@ try {
 </script>
 <link rel="stylesheet" href="<?= h(assetUrl('index.css')) ?>">
 <script src="<?= h(assetUrl('index.js')) ?>"></script>
-<script>
+<script nonce="<?= h($nonce) ?>">
 // ---- Heller/dunkler Modus -------------------------------------------------------------
 function systemPrefersDark() {
     return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -1471,6 +2126,8 @@ function toggleDetails() {
     var enabled  = <?= $pollPicture ? 'true' : 'false' ?>;
     var interval = <?= (int)PICTURE_REFRESH_MS ?>;
     var url      = <?= json_encode($dataUrl) ?>;
+    var allowedAttrs = <?= json_encode(PICTURE_ATTRS) ?>;   // nur diese Attribute dürfen aus der Antwort gesetzt werden (PICTURE_ATTRS)
+    var safeValue    = /^[A-Za-z0-9 .,()#%\-]*$/;            // Darstellungswerte: keine Anführungszeichen, Doppelpunkte, Strichpunkte usw.
     var busy     = false;
     var timer    = null;
     var waiters      = [];
@@ -1482,20 +2139,26 @@ function toggleDetails() {
             var el = document.getElementById(id);
             if (!el) { continue; }
             var spec = values[id];
+            if (typeof spec === 'string') {                         // reiner Text
+                if (el.textContent !== spec) { el.textContent = spec; }
+                continue;
+            }
+            if (spec === null || typeof spec !== 'object') { continue; }   // null o. Ä. ignorieren statt abzubrechen
             if (typeof spec.text === 'string' && el.textContent !== spec.text) {
                 el.textContent = spec.text;
             }
-            if (typeof spec['class'] === 'string' && el.getAttribute('class') !== spec['class']) {
+            if (typeof spec['class'] === 'string' && safeValue.test(spec['class']) && el.getAttribute('class') !== spec['class']) {
                 el.setAttribute('class', spec['class']);
             }
-            if (typeof spec.transform === 'string' && el.getAttribute('transform') !== spec.transform) {
+            if (typeof spec.transform === 'string' && safeValue.test(spec.transform) && el.getAttribute('transform') !== spec.transform) {
                 el.setAttribute('transform', spec.transform);
             }
             if (spec.attrs && typeof spec.attrs === 'object') {
                 for (var name in spec.attrs) {
-                    if (Object.prototype.hasOwnProperty.call(spec.attrs, name)
-                        && el.getAttribute(name) !== String(spec.attrs[name])) {
-                        el.setAttribute(name, String(spec.attrs[name]));
+                    if (!Object.prototype.hasOwnProperty.call(spec.attrs, name) || allowedAttrs.indexOf(name) === -1) { continue; }   // z. B. onclick, href: nie setzen
+                    var value = String(spec.attrs[name]);
+                    if (safeValue.test(value) && el.getAttribute(name) !== value) {
+                        el.setAttribute(name, value);
                     }
                 }
             }

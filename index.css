@@ -10,6 +10,7 @@
 .svg-orange-fill{fill:#F29000;}
 .svg-orange-stroke{stroke:#F29000;}
 
+.svg-blue{fill:#72bcd4;}
 .svg-grey{fill:#5E5E5E;}
 
 .svg-blue-stroke{stroke:#1e467d;}
@@ -135,6 +136,7 @@ input:checked + .slider:before {
   --btn-bg: #5E5E5E;         /* Details-Knopf, wie .svg-grey (dunkler als das frühere grey) */
   --btn-fg: #ffffff;
   --nav-icon-size: 40px;     /* Größe der Menü-Symbole */
+  --yellow-1: #ffd500;       /* fehlte bisher: wird von .svg-yellow (oben) verwendet, z. B. Füllung der Batterieanzeige bei 25 bis 50 % */
   color-scheme: light;
 }
 
@@ -142,7 +144,7 @@ input:checked + .slider:before {
 body { font-size: 2vh; }
 
 /* Menü: schlanke Leiste mit Symbolen links und Stand rechts */
-.nav-bar { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
+.nav-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-bottom: 4px; }   /* wrap: bei schmalen Fenstern in eine zweite Zeile statt über den Rand */
 .nav-link { display: inline-flex; padding: 4px; }
 .nav-icon { width: var(--nav-icon-size); height: auto; }
 .stand { margin-left: auto; color: var(--muted); }
@@ -162,10 +164,11 @@ body { font-size: 2vh; }
 }
 .ico-sun { display: none; }   /* im hellen Modus Mond, im dunklen Sonne */
 
-/* Mobile Ansicht: Menü-Symbole etwa 1/3 größer (40px -> 53px).
-   Ohne viewport-Angabe melden Handys eine Seitenbreite von ca. 980px, deshalb gilt zusätzlich die Touch-Erkennung. */
+/* Mobile Ansicht: Menü-Symbole größer (40px -> 69px).
+   Die Seite meldet dem Handy eine Breite von 980px (viewport in index.php) und wird auf die Bildschirmbreite verkleinert,
+   deshalb gilt die Regel zusätzlich für Touch-Geräte statt nur für schmale Fenster. */
 @media (max-width: 600px), (hover: none) and (pointer: coarse) {
-  :root { --nav-icon-size: 53px; }
+  :root { --nav-icon-size: 69px; }   /* 53 px + 30 %: auf dem Handy wird die Seite auf die Bildschirmbreite verkleinert, die Symbole erscheinen daher kleiner als die Zahl */
 }
 
 /* Texte */
@@ -207,10 +210,14 @@ body { font-size: 2vh; }
 }
 .picture-banner.is-visible { opacity: 0.96; visibility: visible; }
 .energy-picture #liveSVG { transition: opacity 0.2s; }
+/* Die Seite läuft im Standards-Modus (DOCTYPE). Damit sich nichts verschiebt, bleibt das Verhalten des früheren Quirks-Modus erhalten:
+   die Höhe der Grafik (height="75%") galt dort als 75 % der Fensterhöhe, und unter Bildern gab es keine Lücke. */
+.energy-picture #liveSVG { display: block; height: 75vh; }
+.chart-img { vertical-align: bottom; }
 .energy-picture.is-stale #liveSVG { opacity: 0.45; }
 .sw-track { fill: var(--track); stroke: var(--track-stroke); }   /* Boiler-Schalter: Schiene */
 .sw-knob { fill: var(--knob); stroke: var(--knob-stroke); }      /* Boiler-Schalter: Knopf */
-.ind-outline { fill: var(--bg); }                                /* Rand der Richtungspfeile */
+.ind-outline { fill: var(--bg); stroke: var(--bg); }              /* Kontur der Richtungspfeile (Hintergrundfarbe, dick) */
 .dc-outline { stroke: var(--bg); }                               /* Rand des kleinen Solar-Symbols */
 
 /* Dunkelmodus: manuell gewählt */

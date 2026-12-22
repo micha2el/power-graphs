@@ -1,0 +1,144 @@
+<?php
+/**
+ * WETTERSTATION – KONFIGURATION  (config_wetter.php)
+ *
+ * Alle Einstellungen des Dashboards stehen hier. wetter.php lädt diese Datei.
+ *
+ * SICHERHEIT
+ *   - Diese Datei enthält Zugangsdaten (Datenbank-Passwort, Passwort-Hash). Sie darf nicht
+ *     öffentlich lesbar sein: Ein Direktaufruf im Browser liefert nichts (Schutz unten), und die
+ *     .htaccess sperrt sie zusätzlich. Am besten liegt sie außerhalb des Webverzeichnisses; dann
+ *     in wetter.php die Zeile mit "config_wetter.php" auf den neuen Pfad ändern.
+ *   - Nicht in ein öffentliches Repository hochladen.
+ *   - Dateirechte beschränken, z. B.:  chmod 640 config_wetter.php
+ */
+
+// Nur von wetter.php ladbar (verhindert, dass die Datei allein ausgeführt wird)
+defined('WETTER_APP') or exit;
+
+return [
+    // Anzeigename im Browser-Tab
+    'title'           => 'Wetterstation',
+
+    // Intervall der XHR-Abfrage in Sekunden
+    'refresh_seconds' => 8,
+
+    // Quelle der Komponenten-JSON (URL). Die Quelle liefert die Komponenten seitenweise;
+    // wetter.php ruft sie so oft mit ?offset=… auf, bis "total" erreicht ist, und fügt
+    // alle Seiten zu einer Gesamtliste zusammen.
+    // Zum Testen geht auch ein lokaler Dateipfad, z. B. 'daten/components.json'.
+    'source_url'      => 'http://192.168.1.120/rpc/Shelly.GetComponents',
+
+    // Datei mit den Werten des Innensensors (JSON, wie in daten/sensor_data.tmp):
+    //   humidity:0 -> rh (Luftfeuchte %)      temperature:0 -> tC (Temperatur °C)
+    //   devicepower:0 -> battery -> percent (%) und V (Volt)
+    // Pfad absolut oder relativ zu wetter.php (relative Pfade dürfen den Ordner nicht verlassen).
+    // Besser: Datei außerhalb des Webverzeichnisses ablegen, z. B. '/var/lib/wetter/sensor_data.json'.
+    // Leer lassen = Innenansicht ohne Daten.
+    'indoor_file'     => '/path/shelly_sensor_data/sensor_data.tmp',
+
+    // Link in der Statusleiste (Haus-Symbol), z. B. zur Smart-Home-Oberfläche.
+    // Leer lassen, um das Symbol auszublenden. Erlaubt: http(s)://… oder ein Pfad ab "/".
+    'home_url'        => 'https://seite',
+
+    // Timeout je Einzelabruf in Sekunden und maximale Anzahl Seiten je Aktualisierung
+    'http_timeout'    => 4,
+    'max_pages'       => 50,
+
+    // Obergrenze für eine Antwort der Quelle bzw. eine Datei (Bytes) – schützt vor riesigen Antworten
+    'max_bytes'       => 2 * 1024 * 1024,
+
+    // ID des BTHome-Geräts, dessen last_updated_ts angezeigt wird (bthomedevice:200)
+    'device_id'       => 200,
+
+    // Startdesign: 'dark' (wie Vorlage), 'light' oder 'auto' (folgt dem System)
+    'default_theme'   => 'dark',
+
+    // Nach so vielen Sekunden ohne neue Sensordaten gilt die Anzeige als veraltet (0 = aus)
+    'stale_after'     => 300,
+
+    // Umrechnung zwischen Helligkeit (lux) und Sonnenlicht (W/m²), falls der Sensor nur einen der
+    // beiden Werte liefert: lux ÷ Wert = W/m² (Tageslicht ca. 120 lux je W/m²)
+    'lux_per_wm2'     => 120,
+
+    // ---- Sicherheit -----------------------------------------------------------------
+    // Zwischenspeicher in Sekunden: Mehrere Browser-Tabs oder Besucher lösen dann nur einen
+    // einzigen Abruf der Sensoren aus (0 = aus). Sollte kleiner sein als 'refresh_seconds'.
+    'cache_seconds'   => 4,
+
+    // Erlaubte Netze (CIDR). Leer = jeder darf zugreifen. Beispiel für ein Heimnetz:
+    //   ['127.0.0.1', '::1', '192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12']
+    // Hinweis: Hinter einem Reverse-Proxy sieht PHP nur die Adresse des Proxys – dann stattdessen
+    // das Passwort unten verwenden oder die Adresse des Proxys erlauben.
+    'allowed_networks' => [],
+
+    // Zugriffsschutz per Benutzername und Passwort (HTTP Basic). Leer = aus.
+    // Passwort-Hash erzeugen:  php -r "echo password_hash('MeinGeheimesPasswort', PASSWORD_DEFAULT);"
+    // Nur zusammen mit HTTPS verwenden, sonst wird das Passwort unverschlüsselt übertragen.
+    'auth_user'          => '',
+    'auth_password_hash' => '',
+
+    // true = technische Fehlerdetails (z. B. Adressen) auch im Browser anzeigen. Nur zur Fehlersuche!
+    'debug'           => false,
+
+    // Zeitzone für Datum/Uhrzeit der Diagramme. Sie sollte zur Zeitzone des Rechners passen, auf dem
+    // wetter_db.sh läuft, denn dieses Skript speichert die Zeitpunkte in seiner lokalen Zeit.
+    'timezone'        => 'Europe/Berlin',
+
+    // ---- Datenbank für die Diagramme (PostgreSQL) -----------------------------------
+    // Die Diagramme lesen die Tabellen, die wetter_db.sh befüllt. Empfohlen: ein eigener Benutzer
+    // mit NUR Leserechten (SELECT) auf diese vier Tabellen. Benötigt die PHP-Erweiterung pdo_pgsql.
+    'db' => [
+        'host'                  => 'localhost',   // auch ein Socket-Pfad wie /var/run/postgresql ist möglich
+        'port'                  => 5432,
+        'name'                  => 'db_name',
+        'user'                  => 'login',
+        'password'              => 'passwort',
+        'sslmode'               => 'prefer',      // disable | allow | prefer | require | verify-ca | verify-full
+        'connect_timeout'       => 5,             // Sekunden
+        'statement_timeout_ms'  => 8000,          // längere Abfragen werden abgebrochen
+
+        // Tabellennamen (bei Bedarf mit Schema, z. B. "wetter.outdoor_weather")
+        'tbl_outdoor'           => 'outdoor_weather',
+        'tbl_indoor'            => 'indoor_weather',
+        'tbl_outdoor_daily'     => 'outdoor_weather_daily',
+        'tbl_indoor_daily'      => 'indoor_weather_daily',
+    ],
+
+    // ---- Diagramme -----------------------------------------------------------------
+    'charts' => [
+        // Drei Zeiträume (Umschalter oben auf der Diagramm-Seite):
+        'daily_hours'      => 24,     // "Täglich":     letzte N Stunden, Messreihe aus outdoor_weather / indoor_weather
+        'weekly_days'      => 7,      // "Wöchentlich": letzte N Tage,    Messreihe aus outdoor_weather / indoor_weather (2 bis 31)
+        'monthly_days'     => 28,     // "Monatlich":   letzte N Tage,    Tageswerte aus outdoor_weather_daily / indoor_weather_daily (2 bis 366)
+        'max_points'       => 1500,   // höchstens so viele Messpunkte je Diagramm (sonst wird ausgedünnt)
+        'refresh_seconds'  => 60,     // Aktualisierung der geöffneten Diagramm-Seite
+        'cache_seconds'    => 30,     // Zwischenspeicher: viele Besucher = nur eine Datenbankabfrage
+    ],
+
+    // Zuordnung der Komponenten zu den Kacheln.
+    // Ein Sensor passt, wenn alle angegebenen Felder passen:
+    //   id   = Sensor-ID (Liste)          obj = BTHome-Objekt-ID (Liste)
+    //   idx  = Index des Objekts          name = Regex auf den Sensornamen
+    //   not  = Ausschluss-Regex auf den Sensornamen
+    // Die erste passende Regel gewinnt.
+    'map' => [
+        'temp'        => [['obj' => [2, 69, 87, 88], 'not' => '/innen|indoor/iu']],
+        'humidity'    => [['obj' => [3, 46],         'not' => '/innen|indoor/iu']],
+        'dew_point'   => [['obj' => [8],             'not' => '/innen|indoor/iu']],
+        'feels_like'  => [['name' => '/gef(ü|u)hlt|feels/iu']],
+        'wind_dir'    => [['obj' => [94]]],
+        'wind_avg'    => [['obj' => [68], 'name' => '/geschw|durchschn|average|speed/iu'],
+                          ['obj' => [68], 'idx' => 0]],
+        'wind_gust'   => [['obj' => [68], 'name' => '/spitze|b(ö|oe)e|gust/iu'],
+                          ['obj' => [68], 'idx' => 1]],
+        'rain_rate'   => [['name' => '/rate|intensit/iu']],
+        'rain_total'  => [['obj' => [95]]],
+        'rain_active' => [['obj' => [32]]],
+        'pressure'    => [['obj' => [4]]],
+        'uv'          => [['obj' => [70]]],
+        'lux'         => [['obj' => [5]]],
+        'sunlight'    => [['name' => '/sonnen|solar|strahl|irradi/iu']],
+        'battery'     => [['id' => [200]], ['obj' => [1]]],   // bthomesensor:200 = Ladung in %
+        'battery_v'   => [['id' => [209]]],                   // bthomesensor:209 = Batteriespannung
+    ],];
