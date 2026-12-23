@@ -227,6 +227,7 @@ const DECT_OVERWRITE_FILE = '/home/tmp_www/dect_overwrite.tmp';   // Marker-Date
 const DECT_FORCE_ON_FILE  = '/home/tmp_www/dect_force_on.tmp';    // Marker-Datei Zwangs-an
 const SHELLY_STATUS_URL   = 'http://192.168.1.190/rpc/Shelly.GetStatus'; // '' = Lampe deaktivieren
 const SHELLY_SAUNA_URL   = 'http://192.168.1.191/rpc/EM.GetStatus?id=0'; // Status der Sauna
+const SHELLY_SAUNA_SW    = 'http://192.168.1.194/rpc/Shelly.GetStatus'; // Status des Shelly Switch an der Sauna mit Sensor
 const SHELLY_SENSOR_DATA = '/var/www/html/shelly_sensor_data/sensor_data.tmp'; // H&T Sensor data
 const SWITCH_STATE_DIR    = '/home/tmp_www';   // Ablage der Schaltzustände (TV, Drucker), siehe saveSwitchState()
 
@@ -1100,10 +1101,10 @@ function buildSensorData(?string $sensor): string
  * Temperatur aus den Sensordaten (JSON der Datei SHELLY_SENSOR_DATA) als Text, z. B. "21.3°C".
  * '– °C', wenn die Daten fehlen oder die Temperatur nicht enthalten ist.
  */
-function sensorTempText(?string $sensor): string
+function saunaTempText(?string $sensor): string
 {
     $data = $sensor === null ? null : json_decode($sensor, true);
-    $temp = is_array($data) ? ($data['temperature:0']['tC'] ?? null) : null;
+    $temp = is_array($data) ? ($data['temperature:100']['tC'] ?? null) : null;
     return is_numeric($temp) ? round((float)$temp, 1) . '°C' : '– °C';
 }
 
@@ -1114,11 +1115,11 @@ function sensorTempText(?string $sensor): string
  */
 function buildSaunaTemperature(?string $sensor): string
 {
-    if (SHELLY_SAUNA_URL === '' || SHELLY_SENSOR_DATA === '') {
+    if (SHELLY_SAUNA_SW === ''){
         return '';
     }
     $pill = svgLabel(
-        'sensor-sauna-temp', 'text-sensor-sauna-temp', SAUNA_POS[0] + 12, SAUNA_POS[1] - 0.5, 12, 'svg-blue', sensorTempText($sensor), 2.5
+        'sensor-sauna-temp', 'text-sensor-sauna-temp', SAUNA_POS[0] + 12, SAUNA_POS[1] - 0.5, 12, 'svg-blue', saunaTempText($sensor), 2.5
     );
     return svgTag('g', ['id' => 'saunasensor'], $pill);
 }
@@ -1298,7 +1299,7 @@ function buildBoilerControl(array $st): string
 }
 
 /** Gesamtbild: Wechselrichter in der Mitte, DC/Batterie/Netz/Haus außen. */
-function buildInverterPicture(array $p, array $st, ?bool $lampOn, ?string $sauna, ?string $sensor): string
+function buildInverterPicture(array $p, array $st, ?bool $lampOn, ?string $sauna, ?string $sensor, ?string $sauna_sw): string
 {
     // Filter für Symbole: icon-off = ausgegraut (Boiler bei Zwangs-aus, Geräte bei 0 W, Lampe aus).
     // Aktive Symbole bleiben unverändert: die Plaketten in pics/*.svg sind bereits grün.
@@ -1310,7 +1311,7 @@ function buildInverterPicture(array $p, array $st, ?bool $lampOn, ?string $sauna
     $svg .= svgCircle('canvas-inverter', INVERTER_CENTER[0], INVERTER_CENTER[1], 'svg-green');
     $svg .= svgIcon('shape-inverter', 'inverter', INVERTER_CENTER[0] - 12.5, INVERTER_CENTER[1] - 12.5, 25);
     $svg .= buildSensorData($sensor);
-    $svg .= buildSaunaTemperature($sensor);
+    $svg .= buildSaunaTemperature($sauna_sw);
 
     $root = '<svg _ngcontent-c4="" class="mainsvg" height="75%" id="liveSVG" viewBox="0 0 110 100" width="100%">'
           . $svg . '</svg>';
@@ -1546,6 +1547,18 @@ function fetchSaunaState(string $url): ?string
     $data = json_decode($payload, true);
     $power = is_array($data) ? ($data['total_aprt_power'] ?? null) : null;
     return is_numeric($power) ? (round((float)$power, 2) . ' W') : null;
+}
+
+function fetchSaunaTemp(string $url): ?string
+{
+    if ($url === '') {
+       return null;
+    }
+    $payload = httpGet($url, 1.0, false, true, 'shelly-sauna-sw');
+    if ($payload === null) {
+       return null;
+    }
+    return $payload;
 }
 
 function fetchSensorData(string $path): ?string
@@ -1933,9 +1946,9 @@ function describeSpecialMapping(array $special): array
     return $rows;
 }
 
-function renderPicture(array $params, ?bool $lampOn, ?string $sauna, ?string $sensor): string
+function renderPicture(array $params, ?bool $lampOn, ?string $sauna, ?string $sensor, ?string $sauna_sw): string
 {
-    return buildInverterPicture($params, buildPictureState($params), $lampOn, $sauna, $sensor) . '<br><br>';
+    return buildInverterPicture($params, buildPictureState($params), $lampOn, $sauna, $sensor, $sauna_sw) . '<br><br>';
 }
 
 ########################################################################################
@@ -1985,6 +1998,7 @@ foreach (['temps', 'power', 'consumption', 'details'] as $key) {
 $pictureParams = collectPictureParams($cfg, $inverter, $smart, $devices);
 $shelly_params = fetchSaunaState(SHELLY_SAUNA_URL);
 $shelly_sensor = fetchSensorData(SHELLY_SENSOR_DATA);
+$shelly_sauna_sw = fetchSaunaTemp(SHELLY_SAUNA_SW);
 
 if (($_GET['data'] ?? '') === 'picture') {
     header('Cache-Control: no-store');
@@ -2007,7 +2021,7 @@ if (($_GET['data'] ?? '') === 'picture') {
         $state['sensor-home'] = $sensorValues;             // Rohwerte (temp, hum, bat, time) wie bisher
     }
     if (SHELLY_SAUNA_URL !== '' && SHELLY_SENSOR_DATA !== '') {
-        $state['text-sensor-sauna-temp'] = ['text' => sensorTempText($shelly_sensor)];   // Temperatur an der Sauna
+        $state['text-sensor-sauna-temp'] = ['text' => saunaTempText($shelly_sauna_sw)];   // Temperatur an der Sauna
     }
     if (isset($_GET['debug'])) {                      // Prüfhilfe: index.php?data=picture&debug=1
         $state['_zuordnung'] = describeSpecialMapping($pictureParams['special']);
@@ -2028,7 +2042,7 @@ foreach ($errors as $error) {
 // Energiefluss-Grafik (nicht in der Chart-Ansicht); Werte werden per XHR aktualisiert
 $pollPicture = $showPicture && $pictureParams !== null;
 if ($showPicture && $pictureParams !== null) {
-    $body .= renderPicture($pictureParams, fetchLampState(SHELLY_STATUS_URL), $shelly_params, $shelly_sensor);
+    $body .= renderPicture($pictureParams, fetchLampState(SHELLY_STATUS_URL), $shelly_params, $shelly_sensor, $shelly_sauna_sw);
 }
 
 // Detailbereich

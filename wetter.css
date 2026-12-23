@@ -124,7 +124,7 @@ html{height:100%;background:var(--page)}
 body{
   min-height:100%;background:var(--page);color:var(--c-lbl);
   font-family:"Segoe UI","Helvetica Neue",Arial,system-ui,sans-serif;
-  display:grid;place-items:center;
+  display:grid;
   /* Abstand zu Notch / Home-Indikator auf Mobilgeräten */
   padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
 }
@@ -427,7 +427,7 @@ body.charts-page{display:block;padding-bottom:calc(env(safe-area-inset-bottom,0p
 /* Spalten je nach Breite: schmal (Telefon) 1, mittel 2, breit 3 Diagramme nebeneinander */
 .ch-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:.9rem}
 @media (min-width:760px){.ch-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (min-width:1180px){.ch-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (min-width:1180px){.ch-grid{grid-template-columns:repeat(3,minmax(0,2fr))}}
 /* Monatlich (Tageswerte mit Min/Max-Fläche): auf großen Fenstern 1,5-mal so breit, also 2 Diagramme je Zeile.
    Telefon und mittlere Breiten bleiben unverändert. data-range setzt wetter_charts.js. */
 @media (min-width:1180px){#charts-root[data-range="month"] .ch-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
