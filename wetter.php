@@ -684,10 +684,10 @@ function build_payload(array $cfg): array
     }
     if ($v['battery'] === null && $devices) $v['battery'] = $devices[0]['battery'];
 
-    // Regen: Zähler -> Tagesmenge seit 0 Uhr (Zustandsdatei, nur lesend); "es regnet" = Zähler kürzlich gestiegen oder Regen-Sensor "an"
+    // Regen: Zähler -> Tagesmenge seit 0 Uhr (Zustandsdatei, nur lesend); "es regnet" = Zähler kürzlich gestiegen
     $rain = rain_daily($cfg, is_numeric($v['rain_total']) ? (float)$v['rain_total'] : null);
     $v['rain_today']  = $rain['today'];
-    $v['rain_rising'] = $rain['rising'] || $v['rain_active'] === true || (is_numeric($v['rain_active']) && $v['rain_active'] > 0);
+    $v['rain_rising'] = $rain['rising'];                              // nur der Regenzähler zählt (nicht der Sensor "Regen an/aus")
 
     // 4c. Fehlende Werte berechnen, falls möglich
     $derived = [];

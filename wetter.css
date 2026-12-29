@@ -37,7 +37,7 @@
   /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
   --sky-n-t:#33407a; --sky-n-b:#7088c8; --sky-d-t:#69b4ee; --sky-d-b:#dff1ff;
   --cloud:#ffffff; --snow:#ffffff; --grass:#4fae5b; --rainc:#3c78c8;
-  --cloud-dense:#b4bccf; --cloud-rain:#8993aa; --overcast:#6e768f; --grass-aut:#8c8f45; --grass-win:#8a7f68; --moon-shade:#27316a;
+  --cloud-light:#ffffff; --cloud-dense:#b4bccf; --cloud-rain:#8993aa; --overcast:#6e768f; --grass-aut:#8c8f45; --grass-win:#8a7f68; --moon-shade:#27316a;
   /* Mondphase */
   --moon-dark:#c9d0e8; --moon-lit:#f2b600;
   /* Statusleiste */
@@ -61,7 +61,7 @@
   /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
   --sky-n-t:#04051a; --sky-n-b:#0f1446; --sky-d-t:#1b4f8f; --sky-d-b:#5aa6e0;
   --cloud:#8d94c4; --snow:#f4f7ff; --grass:#2f7a3a; --rainc:#8fb8ff;
-  --cloud-dense:#646c97; --cloud-rain:#454c73; --overcast:#0a0d24; --grass-aut:#5c6a2c; --grass-win:#4e4a3c; --moon-shade:#161b3d;
+  --cloud-light:#eef3ff; --cloud-dense:#646c97; --cloud-rain:#454c73; --overcast:#0a0d24; --grass-aut:#5c6a2c; --grass-win:#4e4a3c; --moon-shade:#161b3d;
   /* Mondphase */
   --moon-dark:#14162c; --moon-lit:#ffd23f;
   /* Statusleiste */
@@ -85,7 +85,7 @@
   /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
   --sky-n-t:#04051a; --sky-n-b:#0f1446; --sky-d-t:#1b4f8f; --sky-d-b:#5aa6e0;
   --cloud:#8d94c4; --snow:#f4f7ff; --grass:#2f7a3a; --rainc:#8fb8ff;
-  --cloud-dense:#646c97; --cloud-rain:#454c73; --overcast:#0a0d24; --grass-aut:#5c6a2c; --grass-win:#4e4a3c; --moon-shade:#161b3d;
+  --cloud-light:#eef3ff; --cloud-dense:#646c97; --cloud-rain:#454c73; --overcast:#0a0d24; --grass-aut:#5c6a2c; --grass-win:#4e4a3c; --moon-shade:#161b3d;
   /* Mondphase */
   --moon-dark:#14162c; --moon-lit:#ffd23f;
   /* Statusleiste */
@@ -109,7 +109,7 @@
   /* Wetterszene: Himmel (n = Nacht, d = Tag), Wolken, Boden, Regen */
   --sky-n-t:#33407a; --sky-n-b:#7088c8; --sky-d-t:#69b4ee; --sky-d-b:#dff1ff;
   --cloud:#ffffff; --snow:#ffffff; --grass:#4fae5b; --rainc:#3c78c8;
-  --cloud-dense:#b4bccf; --cloud-rain:#8993aa; --overcast:#6e768f; --grass-aut:#8c8f45; --grass-win:#8a7f68; --moon-shade:#27316a;
+  --cloud-light:#ffffff; --cloud-dense:#b4bccf; --cloud-rain:#8993aa; --overcast:#6e768f; --grass-aut:#8c8f45; --grass-win:#8a7f68; --moon-shade:#27316a;
   /* Mondphase */
   --moon-dark:#c9d0e8; --moon-lit:#f2b600;
   /* Statusleiste */
@@ -248,14 +248,14 @@ body{
 .moon-dark{fill:var(--moon-dark)}
 .moon-lit{fill:var(--moon-lit)}
 
-/* Wetterszene. wetter.js setzt data-day, data-dense (dichte Wolken), data-rain, data-snow und data-season;
-   hier werden dadurch Gruppen ein- bzw. ausgeblendet und Farben gewählt. */
+/* Wetterszene. wetter.js setzt data-day, data-dense (dichte Wolken), data-light (leicht bewölkt), data-rain,
+   data-snow und data-season; hier werden dadurch Gruppen ein- bzw. ausgeblendet und Farben gewählt. */
 #scene{position:absolute;inset:0;width:100%;height:100%;display:block;
   --sky-t:var(--sky-n-t);--sky-b:var(--sky-n-b)}                      /* Standard: Nacht */
 #scene[data-day="1"]{--sky-t:var(--sky-d-t);--sky-b:var(--sky-d-b)}   /* Tag */
 #scene [data-g]{display:none}                                          /* alles aus, die Regeln unten schalten ein */
-#scene [data-g="clouds"]{display:inline}                               /* leichte Wolken (angedeutet) */
-#scene[data-dense="1"] [data-g="clouds"]{display:none}                 /* ... bei dichter Decke nicht nötig */
+#scene[data-light="1"] [data-g="light"]{display:inline}                /* leicht bewölkt: dünne Wolken */
+#scene[data-light="1"] [data-g="sun"]{opacity:.62}                     /* ... die Sonne scheint nur schwach durch */
 #scene[data-day="1"][data-dense="0"] [data-g="sun"]{display:inline}    /* Sonne: nur Tag und keine dichten Wolken */
 #scene[data-day="0"][data-dense="0"] [data-g="moon"],
 #scene[data-day="0"][data-dense="0"] [data-g="stars"]{display:inline}  /* Mond + Sterne: nur Nacht und keine dichten Wolken */
@@ -268,13 +268,21 @@ body{
 #scene .crater{fill:#d9cfe6;opacity:.7}
 #scene .sunball{fill:#ffd23f}
 #scene .rays line{stroke:#ffd23f;stroke-width:6;stroke-linecap:round}
-#scene .clouds path{fill:var(--cloud);opacity:.22}
+#scene .light use{fill:var(--cloud-light);opacity:.92}
 #scene .overcast{fill:var(--overcast);opacity:0}                       /* Himmel dunkler bei dichten Wolken */
 #scene[data-dense="1"] .overcast{opacity:.32}
 #scene[data-rain="1"] .overcast{opacity:.5}
 #scene .dense use,#scene .dense rect{fill:var(--cloud-dense);opacity:.97}
 #scene[data-rain="1"] .dense use,#scene[data-rain="1"] .dense rect{fill:var(--cloud-rain)}               /* Regenwolken dunkler */
-#scene .rain line{stroke:var(--rainc);stroke-width:2.4;stroke-linecap:round;opacity:.78}
+#scene .rain line{stroke:var(--rainc);stroke-linecap:round}
+#scene .rain .far line{stroke-width:1.3;opacity:.45}                   /* Regen in drei Schichten: fern, mittel, nah */
+#scene .rain .mid line{stroke-width:2;opacity:.7}
+#scene .rain .near line{stroke-width:2.8;opacity:.85}
+#scene .rain .drops{animation:rainfall linear infinite}                /* Tropfen fallen schräg nach unten (siehe wetter.js) */
+#scene .rain .far{animation-duration:1.15s}
+#scene .rain .mid{animation-duration:.8s}
+#scene .rain .near{animation-duration:.55s}
+@keyframes rainfall{from{transform:translate(0,0)}to{transform:translate(-48px,160px)}}
 #scene .ground{fill:var(--grass)}                                      /* Frühling/Sommer: Gras */
 #scene[data-season="autumn"] .ground{fill:var(--grass-aut)}
 #scene[data-season="winter"] .ground{fill:var(--grass-win)}
@@ -332,7 +340,8 @@ body{
 .btn:hover,.home:hover{color:var(--c-lbl)}
 .btn:focus-visible,.home:focus-visible{outline:2px solid var(--c-teal);outline-offset:2px}
 
-@media (prefers-reduced-motion:reduce){.stage,.num[role="img"],.wind-toggle,.sun-toggle,.view-toggle{transition:none}}
+@media (prefers-reduced-motion:reduce){.stage,.num[role="img"],.wind-toggle,.sun-toggle,.view-toggle{transition:none}
+  #scene .rain .drops{animation:none}}                                    /* wer weniger Bewegung wünscht: stehender Regen */
 
 /* ---------------------------------------------------------------------
  *  8. MOBIL

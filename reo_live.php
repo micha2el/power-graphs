@@ -9,6 +9,18 @@
  * Die Seite zeigt eine Ladeanzeige, bis das erste Bild ankommt, und danach
  * Datenmenge, Datenrate, Bildanzahl und Laufzeit des laufenden Streams.
  *
+ * Seitenbreite: ab 1069 px Fensterbreite immer 80 % der Breite, darunter volle Breite. Beim Zoomen des Browsers (Strg +/-)
+ * wachsen und schrumpfen die Kamerabilder mit (die Breite bleibt dann in CSS-Pixeln gleich, siehe Skript im <head>).
+ *
+ * Heller/dunkler Modus: folgt der Browser-Einstellung; das Symbol rechts in der Menüzeile schaltet um. Die Wahl wird im
+ * Browser gespeichert (localStorage-Schlüssel "theme", derselbe wie auf der Energie-Seite).
+ *
+ * Zwei Ansichten (Schalter hinter "Stop", Standard = Einzelansicht):
+ *   Einzelansicht: eine Kamera nach Wahl, Snapshot- oder ffmpeg-Modus (wie bisher)
+ *   Dashboard    : alle Kameras gleichzeitig per HTTP-API, höchstens 2 je Zeile. Je Kamera wird im Takt von $FPS ein
+ *                  einzelnes Bild (Snapshot) geholt; es bleiben keine Verbindungen dauerhaft offen (Browser erlauben nur
+ *                  ca. 6 gleichzeitige Verbindungen je Server, und jeder offene Stream würde einen PHP-Prozess belegen).
+ *
  * Aufrufe:
  *   reolink_live.php                                        -> Webseite mit Auswahl
  *   ?action=stream&cam=ID&mode=snapshot|ffmpeg&quality=sub|main
@@ -16,7 +28,7 @@
  *   ?action=stats&sid=STREAM_ID                             -> JSON mit Zählerständen (per XHR)
  *   ?action=mjpeg&cam=ID[&sid=..]                           -> MJPEG via Snapshots
  *   ?action=mjpeg_ffmpeg&cam=ID&quality=sub|main[&sid=..]   -> MJPEG via ffmpeg/RTSP
- *   ?action=snapshot&cam=ID                                 -> einzelnes JPEG
+ *   ?action=snapshot&cam=ID                                 -> einzelnes JPEG (der Login-Token wird zwischengespeichert)
  *
  * Einbinden in eine andere Seite (ohne Zähler, "sid" ist optional):
  *   <img src="reolink_live.php?action=mjpeg_ffmpeg&cam=cam1&quality=sub">
@@ -132,6 +144,36 @@ function reolink_snapshot(array $cam, ?string &$token): ?string
         $token = null; // Neu einloggen und noch einmal versuchen
     }
     return null;
+}
+
+// ---------------------------------------------------------------------
+// Token-Zwischenspeicher für einzelne Snapshots (Dashboard): Ohne ihn würde jedes Einzelbild einen neuen Login an der
+// Kamera auslösen; Kameras begrenzen die Zahl der Anmeldungen, und alte Anmeldungen anderer Geräte würden verdrängt.
+// ---------------------------------------------------------------------
+
+/** Datei mit dem Token einer Kamera (der Name enthält nur einen Hash, keine Zugangsdaten). */
+function token_path(array $cam): string
+{
+    return sys_get_temp_dir() . '/reolink_token_' . sha1($cam['ip'] . '|' . $cam['user'] . '|' . (int)$cam['channel']) . '.json';
+}
+
+/** Zwischengespeicherter Token der Kamera; null, wenn keiner da ist oder er älter als 50 Minuten ist (er gilt 60 Minuten). */
+function token_cache_read(array $cam): ?string
+{
+    $raw  = @file_get_contents(token_path($cam));
+    $data = $raw !== false ? json_decode($raw, true) : null;
+    if (is_array($data) && is_string($data['token'] ?? null) && (time() - (int)($data['time'] ?? 0)) < 3000) {
+        return $data['token'];
+    }
+    return null;
+}
+
+/** Token zwischenspeichern; die Datei ist nur für den Webserver-Benutzer lesbar. */
+function token_cache_write(array $cam, string $token): void
+{
+    $old = umask(0077);
+    @file_put_contents(token_path($cam), json_encode(['token' => $token, 'time' => time()]), LOCK_EX);
+    umask($old);
 }
 
 /** Kamera anhand der ID aus dem Request holen (nur IDs aus der Konfiguration erlaubt). */
@@ -396,11 +438,15 @@ switch ($action) {
     // ---- Einzelbild ----------------------------------------------------
     case 'snapshot':
         [$id, $cam] = get_cam_or_fail($CAMERAS);
-        $token = null;
-        $img   = reolink_snapshot($cam, $token);
+        $token  = token_cache_read($cam);
+        $cached = $token;
+        $img    = reolink_snapshot($cam, $token);
         if ($img === null) {
             http_response_code(502);
             exit('Kamera nicht erreichbar');
+        }
+        if ($token !== null && $token !== $cached) {
+            token_cache_write($cam, $token);   // neu angemeldet: Token für die nächsten Bilder merken
         }
         header('Content-Type: image/jpeg');
         header('Cache-Control: no-store');
@@ -570,8 +616,10 @@ switch ($action) {
 // HTML-Seite (nur Kamera-IDs und Namen, keine Zugangsdaten)
 // ---------------------------------------------------------------------
 $options = [];
+$camList = [];   // Dashboard: nur ID und Name, keine Zugangsdaten
 foreach ($CAMERAS as $id => $cam) {
     $options[$id] = $cam['name'];
+    $camList[]    = ['id' => (string)$id, 'name' => (string)$cam['name']];
 }
 $ffmpegOk = ffmpeg_available();
 ?>
@@ -581,11 +629,72 @@ $ffmpegOk = ffmpeg_available();
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reolink Live</title>
-<style>
-    :root { --bg:#f4f5f7; --fg:#1d1f23; --card:#fff; --accent:#0b6bcb; --muted:#6b7280; --border:#d9dce1; }
-    @media (prefers-color-scheme: dark) {
-        :root { --bg:#14161a; --fg:#e8eaed; --card:#1e2127; --accent:#4c9aff; --muted:#9aa0a8; --border:#30343b; }
+<script>
+// Manuell gewählten Modus sofort setzen (vor dem ersten Zeichnen); ohne Wahl gilt die Browser-Einstellung
+try {
+    var savedTheme = localStorage.getItem('theme');
+    if (savedTheme === 'dark' || savedTheme === 'light') { document.documentElement.setAttribute('data-theme', savedTheme); }
+} catch (e) { /* Speicher nicht verfügbar */ }
+</script>
+<script>
+// Seitenbreite und Browser-Zoom: Die Breite der Seite wird in CSS-Pixeln gesetzt (--page-w): 80 % der Fensterbreite, bei
+// Fenstern bis 1068 px die volle Breite. Ändert man die Fenstergröße, wird neu berechnet (Bild = 80 % des Fensters).
+// Zoomt man dagegen den Browser (Strg +/-), bleibt die Breite in CSS-Pixeln gleich: dann wachsen bzw. schrumpfen die
+// Kamerabilder wie der Rest der Seite, und bei starkem Vergrößern gibt es einen waagrechten Bildlauf.
+// Zoomen erkennt man daran, dass sich devicePixelRatio ändert, die Fensterbreite in Geräte-Pixeln aber gleich bleibt.
+(function () {
+    var root = document.documentElement, KEY = 'reoLayoutRef';
+    var base = 0, lastDpr = 0, lastPhys = 0, lastOuter = 0, lastInner = 0;
+
+    function scrollbarWidth() {   // Breite einer Bildlaufleiste in CSS-Pixeln (0 bei überlagernden Leisten)
+        var probe = document.createElement('div');
+        probe.style.cssText = 'position:absolute;top:-9999px;width:100px;height:100px;overflow:scroll';
+        root.appendChild(probe);
+        var w = probe.offsetWidth - probe.clientWidth;
+        root.removeChild(probe);
+        return w > 0 ? w : 0;
     }
+    function viewWidth() { return Math.max(1, window.innerWidth - scrollbarWidth()); }
+    function state() { return { dpr: window.devicePixelRatio || 1, inner: window.innerWidth, outer: window.outerWidth || 0 }; }
+    function save(phys) {
+        try { localStorage.setItem(KEY, JSON.stringify({ base: base, phys: Math.round(phys) })); } catch (e) { /* Speicher nicht verfügbar */ }
+    }
+    function apply() {
+        var wide = base > 1068;
+        root.style.setProperty('--page-w', (Math.round((wide ? base * 0.8 : base) * 10) / 10) + 'px');
+        root.classList.add('zoomfix');
+        root.classList.toggle('wide', wide);
+        root.classList.toggle('narrow', base <= 600);   // Dashboard: eine Spalte
+    }
+
+    var c = state(), phys = c.inner * c.dpr, stored = null;
+    try { stored = JSON.parse(localStorage.getItem(KEY)); } catch (e) { /* ignorieren */ }
+    // Fenster in Geräte-Pixeln wie beim letzten Mal: Referenz übernehmen (der Browser merkt sich den Zoom je Seite)
+    base = (stored && stored.base > 0 && Math.abs(stored.phys - phys) <= phys * 0.02) ? stored.base : viewWidth();
+    lastDpr = c.dpr; lastPhys = phys; lastOuter = c.outer; lastInner = c.inner;
+    save(phys);
+    apply();
+
+    window.addEventListener('resize', function () {
+        var n = state(), p = n.inner * n.dpr;
+        var zoom = (Math.abs(n.dpr - lastDpr) > 0.001 && Math.abs(p - lastPhys) <= lastPhys * 0.03)
+                // Ersatz, falls ein Browser devicePixelRatio beim Zoomen nicht ändert: Fenster gleich, innere Breite anders
+                || (n.outer && lastOuter && Math.abs(n.outer - lastOuter) <= 1 && Math.abs(n.inner - lastInner) > 1);
+        if (!zoom) { base = viewWidth(); }   // Fenstergröße geändert: neue Referenz
+        lastDpr = n.dpr; lastPhys = p; lastOuter = n.outer; lastInner = n.inner;
+        save(p);
+        apply();
+    });
+})();
+</script>
+<style>
+    :root { --bg:#f4f5f7; --fg:#1d1f23; --card:#fff; --accent:#0b6bcb; --muted:#6b7280; --border:#d9dce1; color-scheme:light; }
+    /* Dunkel: Browser-Vorgabe, solange nicht manuell auf hell gestellt ... */
+    @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) { --bg:#14161a; --fg:#e8eaed; --card:#1e2127; --accent:#4c9aff; --muted:#9aa0a8; --border:#30343b; color-scheme:dark; }
+    }
+    /* ... oder manuell auf dunkel gestellt */
+    :root[data-theme="dark"] { --bg:#14161a; --fg:#e8eaed; --card:#1e2127; --accent:#4c9aff; --muted:#9aa0a8; --border:#30343b; color-scheme:dark; }
     * { box-sizing: border-box; }
     body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); }
     .wrap { max-width: 1100px; margin: 0 auto; padding: 16px; }
@@ -624,6 +733,54 @@ $ffmpegOk = ffmpeg_available();
 
     .status { margin-top:8px; font-size:.85rem; color:var(--muted); min-height:1.2em; }
     .status.err { color:#d33; }
+
+    /* Umschalter hell/dunkel: letztes Element der Menüzeile, rechtsbündig (auch wenn die Zeile umbricht) */
+    .theme-btn { flex:none; margin-left:auto; display:inline-flex; align-items:center; justify-content:center; width:40px; padding:0; line-height:0; }
+    .theme-btn svg { width:18px; height:18px; }
+    .ico-sun { display:none; }   /* im hellen Modus wird der Mond gezeigt (Klick: dunkel), im dunklen die Sonne (Klick: hell) */
+    :root[data-theme="dark"] .ico-moon { display:none; }
+    :root[data-theme="dark"] .ico-sun  { display:inline; }
+    @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) .ico-moon { display:none; }
+        :root:not([data-theme="light"]) .ico-sun  { display:inline; }
+    }
+
+    /* Seitenbreite: ab 1069 px Fensterbreite immer 80 % der Breite (bis 1068 px unverändert).
+       Mit Skript (Klasse "zoomfix" am <html>) kommt die Breite in CSS-Pixeln aus --page-w und ändert sich beim Zoomen
+       nicht, so zoomen die Kamerabilder mit; ohne Skript gilt die Prozentangabe. */
+    @media (min-width: 1069px) {
+        .wrap { max-width: none; width: 80%; padding-left: 0; padding-right: 0; }
+    }
+    html.zoomfix .wrap { max-width: none; width: var(--page-w); }
+    html.zoomfix.wide .wrap { padding-left: 0; padding-right: 0; }
+    html.zoomfix:not(.wide) .wrap { padding-left: 16px; padding-right: 16px; }
+
+    /* Schalter Einzelansicht / Dashboard */
+    .viewswitch { display:inline-flex; align-items:center; gap:8px; align-self:center; padding:0 4px;
+                  cursor:pointer; user-select:none; }
+    .viewswitch .vs-text { color:var(--muted); font-size:.95rem; }
+    .viewswitch .vs-text.on { color:var(--fg); font-weight:600; }
+    .viewswitch input { -webkit-appearance:none; appearance:none; flex:none; width:44px; height:24px; margin:0; padding:0;
+                        border:0; border-radius:12px; background:var(--muted); position:relative; cursor:pointer;
+                        transition:background .15s; }
+    .viewswitch input::after { content:""; position:absolute; top:3px; left:3px; width:18px; height:18px; border-radius:50%;
+                               background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.35); transition:transform .15s; }
+    .viewswitch input:checked { background:var(--accent); }
+    .viewswitch input:checked::after { transform:translateX(20px); }
+    .viewswitch input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+
+    /* Dashboard: höchstens 2 Kameras je Zeile, danach zeilenweise untereinander (auf schmalen Bildschirmen 1 je Zeile) */
+    .dashboard { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px; }
+    @media (max-width: 600px) { html:not(.zoomfix) .dashboard { grid-template-columns:1fr; } }
+    html.zoomfix.narrow .dashboard { grid-template-columns:1fr; }   /* Spaltenzahl nach der Fensterbreite, nicht nach dem Zoom */
+    .tile { margin:0; min-width:0; }
+    .tile figcaption { display:flex; justify-content:space-between; align-items:baseline; gap:8px; padding:6px 4px 0; font-size:.95rem; }
+    .tile-state { color:var(--muted); font-size:.8rem; font-variant-numeric:tabular-nums; }
+    .tile .spinner { width:36px; height:36px; border-width:3px; }
+    .tile .view.retry { cursor:pointer; }
+    .loader.msg .spinner, .loader.msg .loader-bar,
+    .loader.error .spinner, .loader.error .loader-bar { display:none; }   /* Meldung ohne Ladeanimation */
+    .loader.error { color:#ff9a9a; }
 </style>
 </head>
 <body>
@@ -651,24 +808,42 @@ $ffmpegOk = ffmpeg_available();
 
         <button id="btnReload" class="primary">Neu laden</button>
         <button id="btnStop">Stop</button>
+
+        <label class="viewswitch" title="Zwischen Einzelansicht und Dashboard (alle Kameras) umschalten">
+            <span class="vs-text on" id="vsSingle">Einzelansicht</span>
+            <input type="checkbox" id="viewSwitch" role="switch" aria-checked="false" autocomplete="off"
+                   aria-label="Dashboard-Ansicht mit allen Kameras ein- oder ausschalten">
+            <span class="vs-text" id="vsDash">Dashboard</span>
+        </label>
+
+        <button id="themeBtn" class="theme-btn" type="button" title="Dunklen Modus einschalten" aria-label="Dunklen Modus einschalten">
+            <svg class="ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+            <svg class="ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
     </div>
 
-    <div class="view">
-        <img id="liveImg" class="idle" alt="Live-Bild">
+    <!-- Einzelansicht (Standard): eine Kamera nach Wahl -->
+    <div id="singleView">
+        <div class="view">
+            <img id="liveImg" class="idle" alt="Live-Bild">
 
-        <div id="loader" class="loader" role="status" aria-live="polite">
-            <div class="spinner"></div>
-            <div class="loader-bar"></div>
-            <div id="loaderText">Stream wird geladen …</div>
+            <div id="loader" class="loader" role="status" aria-live="polite">
+                <div class="spinner"></div>
+                <div class="loader-bar"></div>
+                <div id="loaderText">Stream wird geladen …</div>
+            </div>
+        </div>
+
+        <div class="stats" aria-label="Übertragungsstatistik">
+            <div class="stat"><span class="label">Übertragen</span><span class="value" id="statBytes">–</span></div>
+            <div class="stat"><span class="label">Datenrate</span><span class="value" id="statRate">–</span></div>
+            <div class="stat"><span class="label">Bilder</span><span class="value" id="statFrames">–</span></div>
+            <div class="stat"><span class="label">Laufzeit</span><span class="value" id="statTime">–</span></div>
         </div>
     </div>
 
-    <div class="stats" aria-label="Übertragungsstatistik">
-        <div class="stat"><span class="label">Übertragen</span><span class="value" id="statBytes">–</span></div>
-        <div class="stat"><span class="label">Datenrate</span><span class="value" id="statRate">–</span></div>
-        <div class="stat"><span class="label">Bilder</span><span class="value" id="statFrames">–</span></div>
-        <div class="stat"><span class="label">Laufzeit</span><span class="value" id="statTime">–</span></div>
-    </div>
+    <!-- Dashboard: alle Kameras, höchstens 2 je Zeile (die Kacheln werden per JavaScript angelegt) -->
+    <div id="dashboard" class="dashboard" hidden></div>
 
     <div id="status" class="status"></div>
 </div>
@@ -893,21 +1068,225 @@ $ffmpegOk = ffmpeg_available();
         }
     };
 
+    // =====================================================================
+    // Dashboard: alle Kameras gleichzeitig per HTTP-API. Je Kamera wird im Takt von $FPS ein einzelnes Bild (Snapshot)
+    // geholt; es bleibt keine Verbindung dauerhaft offen.
+    // =====================================================================
+    var CAMS             = <?= json_encode($camList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
+    var DASH_INTERVAL_MS = <?= (int)(1000 / max(1, (int)$FPS)) ?>;   // Abstand zwischen zwei Bildern einer Kamera
+    var DASH_MAX_FAILS   = 3;                                        // so viele Fehlversuche in Folge, dann Fehleranzeige
+
+    var viewSwitch = document.getElementById('viewSwitch');
+    var vsSingle   = document.getElementById('vsSingle');
+    var vsDash     = document.getElementById('vsDash');
+    var singleView = document.getElementById('singleView');
+    var dashEl     = document.getElementById('dashboard');
+    var tiles      = [];   // eine Kachel je Kamera
+
+    function two(n) { return (n < 10 ? '0' : '') + n; }
+
+    // Meldung über dem Bild einer Kachel: kind = 'load' (mit Ladeanimation), 'msg' (neutral) oder 'error'
+    function showOverlay(t, text, kind) {
+        t.overlayText.textContent = text;
+        t.overlay.className = 'loader' + (kind === 'load' ? '' : ' ' + kind);
+        t.overlay.hidden = false;
+        t.view.classList.toggle('retry', kind !== 'load');   // Klick auf eine gestoppte/fehlerhafte Kachel lädt sie neu
+    }
+
+    // Alles beenden, was eine Kachel gerade tut (Zeitgeber, laufende Anfrage, Bild)
+    function clearTile(t) {
+        clearTimeout(t.timer);
+        if (t.xhr) { t.xhr.abort(); t.xhr = null; }
+        t.token++;   // macht noch ausstehende Rückrufe wirkungslos
+        t.gotFrame = false;
+        t.img.removeAttribute('src');
+        t.img.classList.add('idle');
+        if (t.url) { URL.revokeObjectURL(t.url); t.url = null; }
+    }
+
+    function stopTile(t, text) {
+        clearTile(t);
+        t.failed = false;
+        t.stopped = true;
+        t.state.textContent = '';
+        if (text) { showOverlay(t, text + ' Klicken zum Starten.', 'msg'); }
+    }
+
+    function tileFail(t, message) {
+        clearTile(t);
+        t.failed = true;
+        t.stopped = false;
+        t.state.textContent = 'Fehler';
+        showOverlay(t, message + ' Klicken zum Neu laden.', 'error');
+    }
+
+    // Neues Bild ist angezeigt: beim ersten Bild die Meldung ausblenden, danach die Uhrzeit des letzten Bildes zeigen
+    function tileFrame(t) {
+        if (!t.gotFrame) {
+            t.gotFrame = true;
+            t.overlay.hidden = true;
+            t.view.classList.remove('retry');
+            t.img.classList.remove('idle');
+        }
+        var d = new Date();
+        t.state.textContent = 'Live · ' + two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
+    }
+
+    function tileNext(t, my, started) {
+        var wait = Math.max(0, DASH_INTERVAL_MS - (Date.now() - started));
+        t.timer = setTimeout(function () { if (my === t.token) { tileFetch(t, my); } }, wait);
+    }
+
+    function tileMiss(t, my, started) {
+        if (++t.fails >= DASH_MAX_FAILS) {
+            tileFail(t, t.gotFrame
+                ? 'Kamera nicht mehr erreichbar.'
+                : 'Keine Daten von der Kamera empfangen. IP, Zugangsdaten und Kameraeinstellungen prüfen.');
+            return;
+        }
+        tileNext(t, my, started);
+    }
+
+    // Ein Einzelbild (Snapshot per HTTP-API) holen und anzeigen
+    function tileFetch(t, my) {
+        var started = Date.now();
+        var xhr = new XMLHttpRequest();
+        t.xhr = xhr;
+        xhr.open('GET', '?action=snapshot&cam=' + encodeURIComponent(t.cam) + '&_=' + started, true);
+        xhr.responseType = 'blob';
+        xhr.timeout = FRAME_TIMEOUT_MS;
+
+        xhr.onload = function () {
+            if (my !== t.token) { return; }
+            if (xhr.status !== 200 || !xhr.response || !xhr.response.size) { tileMiss(t, my, started); return; }
+            t.fails = 0;
+            var previous = t.url;
+            t.url = URL.createObjectURL(xhr.response);
+            t.img.onload = function () {
+                if (previous) { URL.revokeObjectURL(previous); }
+                if (my === t.token) { tileFrame(t); }
+            };
+            t.img.src = t.url;
+            tileNext(t, my, started);
+        };
+        xhr.onerror = xhr.ontimeout = function () { if (my === t.token) { tileMiss(t, my, started); } };
+        xhr.send();
+    }
+
+    function loadTile(t) {
+        clearTile(t);
+        t.failed = false;
+        t.stopped = false;
+        t.fails = 0;
+        t.state.textContent = 'Verbinde …';
+        showOverlay(t, 'Warte auf erstes Bild von der Kamera …', 'load');
+        tileFetch(t, t.token);
+    }
+
+    function buildTiles() {
+        if (tiles.length) { return; }
+        CAMS.forEach(function (cam) {
+            var fig  = document.createElement('figure');   fig.className = 'tile';
+            var view = document.createElement('div');      view.className = 'view';
+            var im   = document.createElement('img');      im.className = 'idle'; im.alt = 'Live-Bild ' + cam.name;
+            var ov   = document.createElement('div');      ov.className = 'loader'; ov.setAttribute('role', 'status');
+            var sp   = document.createElement('div');      sp.className = 'spinner';
+            var bar  = document.createElement('div');      bar.className = 'loader-bar';
+            var tx   = document.createElement('div');
+            var cap  = document.createElement('figcaption');
+            var nm   = document.createElement('span');     nm.textContent = cam.name;
+            var st   = document.createElement('span');     st.className = 'tile-state';
+            ov.appendChild(sp); ov.appendChild(bar); ov.appendChild(tx);
+            view.appendChild(im); view.appendChild(ov);
+            cap.appendChild(nm); cap.appendChild(st);
+            fig.appendChild(view); fig.appendChild(cap);
+            dashEl.appendChild(fig);
+
+            var t = { cam: cam.id, name: cam.name, img: im, view: view, overlay: ov, overlayText: tx, state: st,
+                      gotFrame: false, failed: false, stopped: true, fails: 0, token: 0, timer: null, xhr: null, url: null };
+            view.addEventListener('click', function () { if (t.failed || t.stopped) { loadTile(t); } });
+            tiles.push(t);
+        });
+    }
+
+    function dashStart() {
+        stopStream(true);   // eine laufende Einzelansicht beenden
+        buildTiles();
+        if (!tiles.length) { setStatus('Keine Kameras konfiguriert.', true); return; }
+        setStatus('Dashboard: ' + tiles.length + (tiles.length === 1 ? ' Kamera' : ' Kameras') + ' (HTTP-API, Snapshot)');
+        tiles.forEach(loadTile);
+    }
+
+    function dashStop(silent) {
+        tiles.forEach(function (t) { stopTile(t, silent ? '' : 'Gestoppt.'); });
+        if (!silent) { setStatus('Gestoppt.'); }
+    }
+
+    // ---------- Umschalten Einzelansicht <-> Dashboard ----------
     function updateControls() {
-        qualitySelect.hidden = (modeSelect.value !== 'ffmpeg');   // Qualität nur im ffmpeg-Modus
+        var dash = viewSwitch.checked;
+        camSelect.hidden  = dash;   // im Dashboard werden alle Kameras angezeigt
+        modeSelect.hidden = dash;   // und immer per HTTP-API (Snapshot)
+        qualitySelect.hidden = dash || (modeSelect.value !== 'ffmpeg');   // Qualität nur im ffmpeg-Modus
+    }
+
+    function setView() {
+        var dash = viewSwitch.checked;
+        vsSingle.classList.toggle('on', !dash);
+        vsDash.classList.toggle('on', dash);
+        viewSwitch.setAttribute('aria-checked', dash ? 'true' : 'false');
+        singleView.hidden = dash;
+        dashEl.hidden     = !dash;
+        updateControls();
+        if (dash) {
+            dashStart();
+        } else {
+            dashStop(true);
+            loadStream();   // Einzelansicht wie bisher: gewählte Kamera laden
+        }
     }
 
     camSelect.addEventListener('change', loadStream);
     qualitySelect.addEventListener('change', loadStream);
     modeSelect.addEventListener('change', function () { updateControls(); loadStream(); });
-    document.getElementById('btnReload').addEventListener('click', loadStream);
-    document.getElementById('btnStop').addEventListener('click', function () { stopStream(false); });
+    viewSwitch.addEventListener('change', setView);
+    document.getElementById('btnReload').addEventListener('click', function () {
+        if (viewSwitch.checked) { dashStart(); } else { loadStream(); }
+    });
+    document.getElementById('btnStop').addEventListener('click', function () {
+        if (viewSwitch.checked) { dashStop(false); } else { stopStream(false); }
+    });
 
     // Beim Verlassen der Seite Verbindung sauber schließen
     window.addEventListener('beforeunload', function () { img.removeAttribute('src'); });
 
-    updateControls();
-    loadStream();   // erste Kamera automatisch laden
+    // ---------- Heller/dunkler Modus ----------
+    var themeBtn = document.getElementById('themeBtn');
+    var darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+    function isDark() {
+        var t = document.documentElement.getAttribute('data-theme');
+        return t ? t === 'dark' : !!(darkQuery && darkQuery.matches);
+    }
+    function updateThemeBtn() {
+        var text = isDark() ? 'Hellen Modus einschalten' : 'Dunklen Modus einschalten';
+        themeBtn.title = text;
+        themeBtn.setAttribute('aria-label', text);
+    }
+    themeBtn.addEventListener('click', function () {
+        var next = isDark() ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('theme', next); } catch (e) { /* Speicher nicht verfügbar */ }
+        updateThemeBtn();
+    });
+    if (darkQuery) {   // Browser-Einstellung ändert sich (ohne manuelle Wahl): Beschriftung nachziehen
+        if (darkQuery.addEventListener) { darkQuery.addEventListener('change', updateThemeBtn); }
+        else if (darkQuery.addListener) { darkQuery.addListener(updateThemeBtn); }
+    }
+    updateThemeBtn();
+
+    viewSwitch.checked = false;   // Standard: Einzelansicht (auch wenn der Browser einen alten Zustand wiederherstellen will)
+    setView();                    // zeigt die Einzelansicht und lädt die erste Kamera automatisch
 })();
 </script>
 </body>

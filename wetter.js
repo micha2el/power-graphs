@@ -25,7 +25,7 @@
  *   14. Start
  *
  * Erwartete Werte in der JSON-Antwort ("values"): temp, humidity, dew_point, feels_like,
- * wind_dir, wind_avg, wind_gust, rain_rate, rain_total, rain_today, rain_rising, rain_active, pressure, uv, lux,
+ * wind_dir, wind_avg, wind_gust, rain_rate, rain_total, rain_today, rain_rising, pressure, uv, lux,
  * sunlight, battery, battery_v  (null = nicht vorhanden).
  * Zusätzlich "indoor" (Innensensor): ok, temp, humidity, battery, battery_v, age, stale_after, rssi, error.
  */
@@ -290,7 +290,7 @@
    *               auch bei Sonne oft 0). Nachts gibt es nur klar oder dicht (kein Sonnenlicht messbar).
    *               Das "mögliche Sonnenlicht" wird aus Standort, Datum und Uhrzeit berechnet (Sonnenstand);
    *               ohne Standort gelten feste W/m²-Werte (siehe FALLBACK_*).
-   *   Regen       nur, wenn sich der Regenzähler verändert (steigt) oder der Regen-Sensor "an" meldet:
+   *   Regen       nur, wenn sich der Regenzähler erhöht (der Sensor "Regen an/aus" wird nicht benutzt):
    *               dunkle dichte Wolken und starker Regen
    *   Sonne       nur am Tag, nicht bei dichten Wolken (bei leichter Bewölkung abgeschwächt)
    *   Mond        nur nachts und nur ohne dichte Wolken – in der echten Mondphase (Kalender)
@@ -529,19 +529,31 @@
       rays += `<line x1="0" y1="-50" x2="0" y2="-66" transform="rotate(${i * 30})"/>`;
     }
 
-    // Dichte Wolkendecke: viele große, sich überlappende Wolken in zwei Reihen (x, y, Maßstab)
+    // Dichte Wolkendecke: sich überlappende Wolken in zwei Reihen (x, y, Maßstab). Die Wolken reichen höchstens
+    // bis zum oberen Drittel des Bildes (Bildhöhe 270 -> Unterkante <= 90). Wolkenform: Oberkante y+10*Maßstab,
+    // Unterkante y+80*Maßstab.
     let deck = '';
-    [[-40, -8, 2.0], [40, 14, 1.8], [130, -14, 2.1], [230, 8, 1.9], [330, -10, 2.1], [420, 12, 1.9], [510, -8, 2.0],
-     [80, 52, 1.5], [190, 56, 1.6], [305, 50, 1.5], [420, 58, 1.6], [530, 46, 1.4]]
+    [[-50, -36, 1.5], [40, -32, 1.5], [130, -38, 1.5], [220, -34, 1.5], [310, -37, 1.5], [400, -33, 1.5], [490, -36, 1.5],
+     [-10, -12, 1.2], [85, -9, 1.2], [180, -13, 1.2], [275, -10, 1.2], [370, -12, 1.2], [465, -9, 1.2]]
       .forEach(([x, y, k]) => { deck += `<use href="#cl" transform="translate(${x} ${y}) scale(${k})"/>`; });
 
-    // Starker Regen: viele lange, dicke Tropfen
-    let drops = '';
-    const rnd = seededRandom(7);
-    for (let i = 0; i < 120; i++) {
-      const x = rnd() * 590 - 10, y = 55 + rnd() * 160, len = 14 + rnd() * 16;
-      drops += `<line x1="${x.toFixed(1)}" y1="${y.toFixed(1)}" x2="${(x - len * 0.3).toFixed(1)}" y2="${(y + len).toFixed(1)}"/>`;
-    }
+    // Animierter Regen: drei Schichten (fern, mittel, nah) mit unterschiedlicher Tropfenstärke und Geschwindigkeit.
+    // Jede Schicht ist ein Muster aus Tropfen, das doppelt (um RAIN_TILE versetzt) gezeichnet wird; wetter.css
+    // schiebt die Schicht endlos entlang der Tropfenneigung um genau eine Musterhöhe nach unten, so wiederholt
+    // sich die Bewegung nahtlos. Sichtbar ist nur der Bereich unter den Wolken (clipPath).
+    const RAIN_TILE = 160, RAIN_TOP = 78, RAIN_SLANT = 0.3;
+    let rain = '';
+    [{ cls: 'far', n: 46, len: [9, 15] }, { cls: 'mid', n: 46, len: [14, 22] }, { cls: 'near', n: 30, len: [20, 30] }]
+      .forEach((layer, li) => {
+        const rnd = seededRandom(7 + li * 13);
+        let tile = '';
+        for (let i = 0; i < layer.n; i++) {
+          const x = rnd() * 720 - 80, y = RAIN_TOP + rnd() * RAIN_TILE, len = layer.len[0] + rnd() * (layer.len[1] - layer.len[0]);
+          tile += `<line x1="${x.toFixed(1)}" y1="${y.toFixed(1)}" x2="${(x - len * RAIN_SLANT).toFixed(1)}" y2="${(y + len).toFixed(1)}"/>`;
+        }
+        rain += `<g class="drops ${layer.cls}"><g>${tile}</g>` +
+                `<g transform="translate(${(RAIN_TILE * RAIN_SLANT).toFixed(0)} ${-RAIN_TILE})">${tile}</g></g>`;
+      });
 
     scene.innerHTML = `
       <defs>
@@ -550,6 +562,7 @@
         </linearGradient>
         <radialGradient id="glow"><stop offset="0.55" stop-color="#fff" stop-opacity=".45"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
         <path id="cl" d="M0 80a26 26 0 0 1 12-48 36 36 0 0 1 68 3 24 24 0 0 1 4 45z"/>
+        <clipPath id="rain-clip"><rect x="0" y="78" width="570" height="160"/></clipPath>
       </defs>
       <rect width="570" height="270" fill="url(#sky)"/>
       <!-- Nacht ohne dichte Wolken: Sterne und Mond (echte Mondphase, siehe drawSceneMoon) -->
@@ -561,19 +574,19 @@
       </g>
       <!-- Leicht bewölkt (Tag, Sonnenlicht > 50 W/m²): dünne weiße Wolken, eine davon vor der Sonne -->
       <g class="light" data-g="light">
-        <use href="#cl" transform="translate(28 66) scale(0.85)"/>
-        <use href="#cl" transform="translate(168 30) scale(0.7)"/>
-        <use href="#cl" transform="translate(296 78) scale(0.8)"/>
-        <use href="#cl" transform="translate(424 56) scale(0.95)"/>
+        <use href="#cl" transform="translate(28 16) scale(0.85)"/>
+        <use href="#cl" transform="translate(168 -6) scale(0.7)"/>
+        <use href="#cl" transform="translate(296 20) scale(0.8)"/>
+        <use href="#cl" transform="translate(398 18) scale(0.8)"/>
       </g>
       <!-- Dichte Wolkendecke (bei Regen, Luftfeuchte > 85 %, UV-Index 0 am Tag) -->
       <rect class="overcast" width="570" height="270"/>
-      <g class="dense" data-g="dense"><rect x="0" y="0" width="570" height="100"/>${deck}</g>
+      <g class="dense" data-g="dense"><rect x="0" y="0" width="570" height="76"/>${deck}</g>
       <!-- Boden und Sonnenblume (Wachstumsphase nach Datum) -->
       <path class="ground" d="M0 236 Q90 224 180 232 T360 230 T570 226 V270 H0Z"/>
       <g transform="translate(272 232)" class="plant" id="scene-plant"></g>
       <!-- Starker Regen -->
-      <g class="rain" data-g="rain">${drops}</g>`;
+      <g class="rain" data-g="rain" clip-path="url(#rain-clip)">${rain}</g>`;
 
     const now = new Date();
     drawSceneMoon(now);
@@ -583,7 +596,7 @@
   /**
    * Passt die Szene an die Messwerte an:
    *   Tag/Nacht : Helligkeit (lux) >= 30; sonst Sonnenlicht >= 1 W/m²; sonst Uhrzeit 7–18 Uhr
-   *   Regen     : Regenzähler hat sich erhöht (V.rain_rising, vom Server) oder Regen-Sensor "an"
+   *   Regen     : Regenzähler hat sich erhöht (V.rain_rising, vom Server berechnet)
    *   Licht     : am Tag Verhältnis "gemessen / möglich bei klarem Himmel" (clearSkySunlight),
    *               ersatzweise feste W/m²-Grenzen
    *   Dicht     : Regen, Luftfeuchte > Grenzwert, Licht unter dem Dichte-Anteil oder UV-Index 0 (außer bei klarem Himmel)
@@ -599,7 +612,7 @@
     else isDay = now.getHours() >= 7 && now.getHours() < 18;
 
     const uv = numOrNull(V.uv), humidity = numOrNull(V.humidity), temp = numOrNull(V.temp), sunlight = numOrNull(V.sunlight);
-    const raining = V.rain_rising === true || V.rain_active === true || V.rain_active === 1;
+    const raining = V.rain_rising === true;                          // nur der Regenzähler zählt (vom Server ausgewertet)
     const humid = humidity !== null && humidity > SCENE_CFG.humidityLimit;
 
     // Lichtverhältnisse am Tag: 'clear' | 'light' | 'dense' | null (unbekannt)
