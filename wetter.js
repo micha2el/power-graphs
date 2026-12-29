@@ -25,7 +25,7 @@
  *   14. Start
  *
  * Erwartete Werte in der JSON-Antwort ("values"): temp, humidity, dew_point, feels_like,
- * wind_dir, wind_avg, wind_gust, rain_rate, rain_total, rain_active, pressure, uv, lux,
+ * wind_dir, wind_avg, wind_gust, rain_rate, rain_total, rain_today, rain_rising, rain_active, pressure, uv, lux,
  * sunlight, battery, battery_v  (null = nicht vorhanden).
  * Zusätzlich "indoor" (Innensensor): ok, temp, humidity, battery, battery_v, age, stale_after, rssi, error.
  */
@@ -43,6 +43,9 @@
     catch (e) { return {}; }
   }
   const CFG = Object.assign({ refresh: 8, api: '?api=1', staleAfter: 300, deviceId: 200 }, readConfig());
+  // Einstellungen der Wetterszene (config_wetter.php, Abschnitt 'scene'); hier nur Rückfallwerte
+  const SCENE_CFG = Object.assign(
+    { humidityLimit: 90, latitude: null, longitude: null, clearIndex: 0.70, denseIndex: 0.35 }, CFG.scene || {});
   CFG.refresh = Math.max(2, Number(CFG.refresh) || 8);         // nie schneller als alle 2 Sekunden abrufen
 
   const $  = (sel, root = document) => root.querySelector(sel);
@@ -90,6 +93,7 @@
     reachable: false,  // kam beim letzten Abruf eine lesbare Antwort vom Server?
     pollTimer: null,   // Timer für den nächsten Abruf
     moonKey: '',       // merkt sich, wann die Mondphase zuletzt gezeichnet wurde
+    plantKey: '',      // merkt sich, wann die Sonnenblume zuletzt gezeichnet wurde
   };
 
   /** Prüft, ob eine Server-Antwort die erwartete Form hat (verhindert Abstürze bei kaputten Antworten). */
@@ -273,30 +277,270 @@
 
   /* ===================================================================
    *  6. WETTERSZENE
-   *  Statisch gezeichnet; welche Teile sichtbar sind, steuern die Attribute
-   *  data-day, data-rain, data-cloud und data-snow (siehe wetter.css).
+   *  Das Bild in der Mitte zeigt das Außenwetter als SVG:
+   *
+   *   Himmel      Tag oder Nacht (Helligkeit in lux, sonst Sonnenlicht, sonst Uhrzeit)
+   *   Bewölkung   am Tag drei Stufen:
+   *                 KLAR          Sonnenlicht erreicht >= 70 % dessen, was bei wolkenlosem Himmel möglich wäre
+   *                               -> keine Wolken, volle Sonne
+   *                 LEICHT BEWÖLKT 35 bis 70 % -> dünne Wolken, die Sonne ist schwach zu sehen
+   *                 DICHT         unter 35 % -> dichte Wolken, Sonne verborgen
+   *               Außerdem DICHT bei Regen, Luftfeuchte über dem Grenzwert (Standard 90 %) oder UV-Index 0
+   *               (die UV-Regel gilt nicht, wenn der Himmel messbar klar ist: im Winter ist der UV-Index
+   *               auch bei Sonne oft 0). Nachts gibt es nur klar oder dicht (kein Sonnenlicht messbar).
+   *               Das "mögliche Sonnenlicht" wird aus Standort, Datum und Uhrzeit berechnet (Sonnenstand);
+   *               ohne Standort gelten feste W/m²-Werte (siehe FALLBACK_*).
+   *   Regen       nur, wenn sich der Regenzähler verändert (steigt) oder der Regen-Sensor "an" meldet:
+   *               dunkle dichte Wolken und starker Regen
+   *   Sonne       nur am Tag, nicht bei dichten Wolken (bei leichter Bewölkung abgeschwächt)
+   *   Mond        nur nachts und nur ohne dichte Wolken – in der echten Mondphase (Kalender)
+   *   Boden       Schnee bei <= 0 °C, sonst Gras in Farbe der Jahreszeit
+   *   Sonnenblume Wachstumsphase nach Datum (Europa): Keimling, Jungpflanze, Knospe, Blüte,
+   *               Samenreife, verdorrt
+   *
+   *  Welche Teile sichtbar sind, steuern die Attribute data-day, data-dense, data-light, data-rain,
+   *  data-snow und data-season am <svg> (siehe wetter.css).
    * =================================================================== */
   const scene = $('#scene');
 
-  /** Baut die Szene einmalig auf: Himmel, Sterne, Mond, Sonne, Wolken, Regen, Boden, Sonnenblume. */
+  // Ohne Standort (latitude/longitude = null) gelten feste Grenzwerte für das Sonnenlicht in W/m².
+  // Sie sind nur grob: bei tiefem Sonnenstand (Winter) wird "klar" nie erreicht.
+  const FALLBACK_DENSE_BELOW_WM2 = 100;
+  const FALLBACK_CLEAR_FROM_WM2 = 500;
+  // Unter diesem möglichen Sonnenlicht (Sonne sehr tief) ist der Vergleich nicht aussagekräftig
+  const MIN_CLEAR_SKY_WM2 = 60;
+
+  /**
+   * Möglicher Sonnenschein bei wolkenlosem Himmel (Globalstrahlung in W/m²) für Datum und Uhrzeit.
+   * Sonnenstand nach der NOAA-Näherung, Strahlung nach Haurwitz: 1098 * cos(z) * exp(-0.057 / cos(z)),
+   * z = Zenitwinkel. Ergebnis Mitteleuropa: Juni mittags ca. 900, Dezember mittags ca. 240 W/m².
+   * Gibt null zurück, wenn kein Standort konfiguriert ist oder die Sonne zu tief steht.
+   */
+  function clearSkySunlight(date) {
+    const lat = numOrNull(SCENE_CFG.latitude), lon = numOrNull(SCENE_CFG.longitude);
+    if (lat === null || lon === null) return null;
+    const rad = Math.PI / 180;
+    const utcHour = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
+    const startOfYear = Date.UTC(date.getUTCFullYear(), 0, 1);
+    const doy = Math.floor((date.getTime() - startOfYear) / 86400000) + 1;
+    const g = 2 * Math.PI / 365 * (doy - 1 + (utcHour - 12) / 24);                           // Jahreswinkel
+    const eqTime = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g)
+                   - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));                // Zeitgleichung (Minuten)
+    const decl = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g)
+                 + 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);   // Deklination
+    const solarMinutes = utcHour * 60 + eqTime + 4 * lon;                                    // wahre Sonnenzeit
+    const hourAngle = (solarMinutes / 4 - 180) * rad;
+    const cosZ = Math.sin(lat * rad) * Math.sin(decl) + Math.cos(lat * rad) * Math.cos(decl) * Math.cos(hourAngle);
+    if (cosZ <= 0.02) return null;
+    const ghi = 1098 * cosZ * Math.exp(-0.057 / cosZ);
+    return ghi >= MIN_CLEAR_SKY_WM2 ? ghi : null;
+  }
+
+  /* ---------- Farb- und Rechenhilfen ---------- */
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  /** Mischt zwei Farben "#rrggbb": t = 0 ergibt a, t = 1 ergibt b. */
+  function mixColor(a, b, t) {
+    const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16), k = clamp01(t);
+    const ch = (shift) => Math.round(lerp((pa >> shift) & 255, (pb >> shift) & 255, k));
+    return '#' + [16, 8, 0].map((sh) => ch(sh).toString(16).padStart(2, '0')).join('');
+  }
+
+  /** Zahl oder null (für optionale Messwerte). */
+  const numOrNull = (v) => (v !== null && v !== undefined && v !== '' && isFinite(+v) ? +v : null);
+
+  /* ---------- Jahreszeit und Sonnenblume ---------- */
+
+  // Tage vor Monatsbeginn in einem Jahr ohne 29. Februar
+  const DAYS_BEFORE_MONTH = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+  /** Tag im Jahr (1..365; der 29. Februar zählt wie der 28.). */
+  function dayOfYear(date) {
+    const m = date.getMonth(), d = Math.min(date.getDate(), m === 1 ? 28 : 31);
+    return DAYS_BEFORE_MONTH[m] + d;
+  }
+
+  /** Meteorologische Jahreszeit (Europa, Nordhalbkugel). */
+  function seasonOf(date) {
+    const m = date.getMonth() + 1;
+    return m >= 3 && m <= 5 ? 'spring' : m >= 6 && m <= 8 ? 'summer' : m >= 9 && m <= 11 ? 'autumn' : 'winter';
+  }
+
+  /**
+   * Wachstumsphasen der Sonnenblume über das Jahr. Zwischen den Stützpunkten wird weich
+   * übergeblendet. Spalten: Tag im Jahr, Wuchshöhe, Blattfülle, Knospe/Blütenkopf, Blüte offen,
+   * Verwelken, Kopf hängt (jeweils 0..1).
+   *   Winter  verdorrte Pflanze (Reste des Vorjahres)      Frühling  Keimling, dann Jungpflanze
+   *   Sommer  Knospe, dann volle Blüte                     Herbst    Samenreife, dann verdorrt
+   */
+  const PLANT_KEYS = [
+    //  Tag   höhe  blätter knospe blüte welk  hängt
+    [   1,   0.55,  0.45,   1,     0,    1,    1   ],   // 1. Januar:    trockene Pflanze
+    [  59,   0.55,  0.45,   1,     0,    1,    1   ],   // 28. Februar
+    [  60,   0.08,  0.10,   0,     0,    0,    0   ],   // 1. März:      Keimling (neue Pflanze)
+    [  91,   0.20,  0.30,   0,     0,    0,    0   ],   // 1. April:     Jungpflanze
+    [ 121,   0.45,  0.60,   0,     0,    0,    0   ],   // 1. Mai
+    [ 152,   0.70,  0.85,   0.5,   0,    0,    0   ],   // 1. Juni:      Knospe bildet sich
+    [ 182,   0.95,  1,      1,     0.25, 0,    0   ],   // 1. Juli:      Blüte beginnt
+    [ 196,   1,     1,      1,     1,    0,    0   ],   // Mitte Juli:   volle Blüte
+    [ 244,   1,     1,      1,     1,    0.1,  0.05],   // 1. September: Blüte klingt ab
+    [ 274,   1,     0.9,    1,     0.7,  0.5,  0.5 ],   // 1. Oktober:   Samenreife
+    [ 305,   0.95,  0.6,    1,     0.15, 0.85, 0.85],   // 1. November:  verdorrt
+    [ 335,   0.8,   0.35,   1,     0,    1,    1   ],   // 1. Dezember:  trocken
+    [ 365,   0.6,   0.45,   1,     0,    1,    1   ],   // 31. Dezember
+  ];
+
+  /** Zustand der Pflanze für ein Datum: { h, leaves, bud, bloom, wilt, droop }. */
+  function plantState(date) {
+    const doy = dayOfYear(date);
+    let i = 0;
+    while (i < PLANT_KEYS.length - 2 && doy > PLANT_KEYS[i + 1][0]) i++;
+    const A = PLANT_KEYS[i], B = PLANT_KEYS[i + 1];
+    const t = B[0] === A[0] ? 1 : clamp01((doy - A[0]) / (B[0] - A[0]));
+    const v = (n) => lerp(A[n], B[n], t);
+    return { h: v(1), leaves: v(2), bud: v(3), bloom: v(4), wilt: v(5), droop: v(6) };
+  }
+
+  /** Name der Wachstumsphase (für die Bildbeschreibung). */
+  function plantStageName(date) {
+    const d = dayOfYear(date);
+    return d < 60 || d >= 335 ? 'verdorrte Pflanze (Winter)' : d < 91 ? 'Keimling (Frühling)'
+      : d < 152 ? 'Jungpflanze (Frühling)' : d < 182 ? 'Knospe (Sommer)' : d < 244 ? 'Blüte (Sommer)'
+      : d < 305 ? 'Samenreife (Herbst)' : 'verdorrt (Herbst)';
+  }
+
+  /** Punkt auf der Stängelkurve (kubische Bézierkurve von (0,0) nach (tx,-H)), t = 0..1. */
+  function stemPoint(t, H, tx) {
+    const p = [[0, 0], [0, -H * 0.45], [tx * 0.3, -H * 0.75], [tx, -H]], u = 1 - t;
+    const w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+    return { x: w.reduce((s, k, i) => s + k * p[i][0], 0), y: w.reduce((s, k, i) => s + k * p[i][1], 0) };
+  }
+
+  /** SVG der Sonnenblume für eine Wachstumsphase (Ursprung = Fußpunkt am Boden). */
+  function plantSvg(p) {
+    const H = 118 * p.h, tx = 20 * p.droop;                       // Wuchshöhe, seitliches Neigen der Spitze
+    const stem = mixColor('#4c9a46', '#8a6d3b', p.wilt);
+    const leafC = mixColor('#5aae52', '#a98a3a', p.wilt);
+    const petalC = mixColor('#ffd23f', '#a8741c', p.wilt);
+    const discC = mixColor(mixColor('#6aa84f', '#6b3f12', clamp01(p.bloom * 1.6)), '#2e1c0c', p.wilt);
+    const bractC = mixColor('#4c9a46', '#6b5a2a', p.wilt);
+    let out = `<path d="M0 0 C0 ${(-H * 0.45).toFixed(1)} ${(tx * 0.3).toFixed(1)} ${(-H * 0.75).toFixed(1)} ${tx.toFixed(1)} ${(-H).toFixed(1)}" fill="none" stroke="${stem}" stroke-width="${(2.5 + 3.5 * p.h).toFixed(1)}" stroke-linecap="round"/>`;
+
+    // Blätter: paarweise abwechselnd links/rechts, oben kleiner; verwelkt hängen sie herab
+    const n = Math.max(2, Math.round(2 + p.leaves * 6));
+    for (let i = 0; i < n; i++) {
+      const t = 0.16 + 0.68 * (n === 1 ? 0 : i / (n - 1)), side = i % 2 ? 1 : -1;
+      const s = (0.12 + 0.88 * p.leaves) * (0.55 + 0.45 * p.h) * (1 - 0.4 * (i / n));
+      const pt = stemPoint(t, H, tx);
+      const rot = side * (-10 + 40 * p.wilt);                       // verwelkt: Blatt klappt nach unten
+      out += `<path transform="translate(${pt.x.toFixed(1)} ${pt.y.toFixed(1)}) rotate(${rot.toFixed(0)}) scale(${(s * side).toFixed(2)} ${s.toFixed(2)})" ` +
+             `d="M0 0 C26 -4 38 -22 34 -36 C12 -32 2 -18 0 0Z" fill="${leafC}"/>`;
+    }
+    // Keimling: zwei runde Keimblätter an der Spitze
+    if (p.h < 0.2) {
+      [-1, 1].forEach((sd) => {
+        out += `<ellipse cx="${sd * 6}" cy="${(-H - 1).toFixed(1)}" rx="6" ry="3" transform="rotate(${sd * 20} ${sd * 6} ${(-H - 1).toFixed(1)})" fill="${leafC}"/>`;
+      });
+    }
+
+    // Blütenkopf: Knospe (grün) -> Blüte (gelbe Blütenblätter, brauner Kern) -> Samenkopf (dunkel, hängend)
+    if (p.bud > 0.02) {
+      const r0 = 6 + 14 * p.bud + 8 * p.bloom;                       // Radius des Kerns
+      const hy = -H + 10 * p.droop, rot = p.droop * 100;
+      let head = '';
+      if (p.bloom < 0.35) {                                          // grüne Hüllblätter (Knospe)
+        for (let i = 0; i < 10; i++) {
+          head += `<ellipse cx="0" cy="${(-(r0 + 2)).toFixed(1)}" rx="3.4" ry="${(6 + 5 * p.bud).toFixed(1)}" transform="rotate(${i * 36})" fill="${bractC}" opacity="${(1 - p.bloom * 1.6).toFixed(2)}"/>`;
+        }
+      }
+      if (p.bloom > 0.05) {                                          // gelbe Blütenblätter
+        const L = 6 + 20 * p.bloom;
+        for (let i = 0; i < 16; i++) {
+          if (((i * 7) % 16) / 16 < p.wilt * 0.85) continue;        // verwelkt: Blütenblätter fallen aus
+          head += `<ellipse cx="0" cy="${(-(r0 + L * 0.5 - 2)).toFixed(1)}" rx="${(3.8 + 2 * p.bloom).toFixed(1)}" ry="${(L * 0.5).toFixed(1)}" transform="rotate(${(i * 22.5).toFixed(1)})" fill="${petalC}" opacity="${(1 - 0.35 * p.wilt).toFixed(2)}"/>`;
+        }
+      }
+      head += `<circle r="${r0.toFixed(1)}" fill="${discC}" stroke="${mixColor(discC, '#000000', 0.35)}" stroke-width="1"/>`;
+      if (p.bloom > 0.4 || p.wilt > 0.5) {                           // Kerne als Punktmuster (Spirale)
+        const seedC = mixColor(discC, '#b88a55', 0.45), cnt = 34;
+        for (let i = 1; i <= cnt; i++) {
+          const rr = r0 * 0.92 * Math.sqrt(i / cnt), an = i * 2.39996;
+          head += `<circle cx="${(rr * Math.cos(an)).toFixed(1)}" cy="${(rr * Math.sin(an)).toFixed(1)}" r="1.15" fill="${seedC}"/>`;
+        }
+      }
+      out += `<g transform="translate(${tx.toFixed(1)} ${hy.toFixed(1)}) rotate(${rot.toFixed(0)})">${head}</g>`;
+    }
+    return out;
+  }
+
+  /** Zeichnet die Sonnenblume für das Datum neu (einmal pro Tag nötig). */
+  function drawPlant(date) {
+    const g = $('#scene-plant');
+    if (g) g.innerHTML = plantSvg(plantState(date));
+  }
+
+  /* ---------- Mond in der Szene: echte Mondphase ---------- */
+
+  /**
+   * Zeichnet den Mond der Szene: die dunkle Seite schwach sichtbar, der beleuchtete Teil hell
+   * (Halbkreis + Ellipsenhälfte, wie bei der Kachel "Mondphase"; zunehmend rechts, abnehmend links).
+   * Die Stärke des Leuchtens richtet sich nach dem beleuchteten Anteil.
+   */
+  function drawSceneMoon(date) {
+    const g = $('#scene-moon');
+    if (!g) return;
+    const p = moonPhase(date), r = 50, k = Math.cos(2 * Math.PI * p);
+    const illum = (1 - k) / 2;                                       // 0 = Neumond, 1 = Vollmond
+    const rx = Math.abs(k) * r, sweep = k > 0 ? 0 : 1;
+    const lit = `M0 ${-r} A${r} ${r} 0 0 1 0 ${r} A${rx.toFixed(2)} ${r} 0 0 ${sweep} 0 ${-r}Z`;
+    const mirror = p > 0.5 ? ' transform="scale(-1 1)"' : '';
+    g.innerHTML = `
+      <circle r="82" fill="url(#glow)" opacity="${(0.1 + 0.55 * illum).toFixed(2)}"/>
+      <circle r="${r}" class="moon-shade"/>
+      <clipPath id="scene-moon-lit"><path d="${lit}"${mirror}/></clipPath>
+      <g clip-path="url(#scene-moon-lit)">
+        <circle r="${r}" class="moonball"/>
+        <ellipse cx="-14" cy="-12" rx="14" ry="10" class="maria"/><ellipse cx="14" cy="8" rx="11" ry="9" class="maria"/>
+        <circle cx="-22" cy="16" r="5" class="crater"/><circle cx="24" cy="-18" r="4" class="crater"/>
+        <circle cx="4" cy="30" r="4.5" class="crater"/><circle cx="-4" cy="-32" r="3.5" class="crater"/>
+      </g>`;
+    g.setAttribute('aria-label', 'Mond, ' + Math.round(illum * 100) + ' % beleuchtet');
+  }
+
+  /* ---------- Aufbau ---------- */
+
+  /** Einfacher, wiederholbarer Zufall (immer dieselben Positionen). */
+  function seededRandom(seed) {
+    let s = seed;
+    return () => (s = (s * 16807) % 2147483647) / 2147483647;
+  }
+
+  /** Baut die Szene einmalig auf; Mond und Sonnenblume werden danach nach Datum gezeichnet. */
   function buildScene() {
     if (!scene) return;
 
-    let petals = '';                                      // 14 Blütenblätter im Kreis
-    for (let i = 0; i < 14; i++) {
-      petals += `<ellipse cx="0" cy="-27" rx="7" ry="15" transform="rotate(${i * 360 / 14})" class="petal"/>`;
-    }
     let stars = '';                                       // feste Sternpositionen
     [[40, 40], [120, 24], [190, 66], [250, 30], [330, 52], [400, 22], [520, 40], [60, 110], [150, 96], [360, 100]]
       .forEach(([x, y], i) => { stars += `<circle cx="${x}" cy="${y}" r="${i % 3 ? 1.5 : 2.2}"/>`; });
-    let drops = '';                                       // Regenstriche, gleichmäßig verteilt
-    for (let i = 0; i < 26; i++) {
-      const x = 14 + (i * 23) % 540, y = 70 + (i * 37) % 120;
-      drops += `<line x1="${x}" y1="${y}" x2="${x - 6}" y2="${y + 18}"/>`;
-    }
+
     let rays = '';                                        // 12 Sonnenstrahlen
     for (let i = 0; i < 12; i++) {
       rays += `<line x1="0" y1="-50" x2="0" y2="-66" transform="rotate(${i * 30})"/>`;
+    }
+
+    // Dichte Wolkendecke: viele große, sich überlappende Wolken in zwei Reihen (x, y, Maßstab)
+    let deck = '';
+    [[-40, -8, 2.0], [40, 14, 1.8], [130, -14, 2.1], [230, 8, 1.9], [330, -10, 2.1], [420, 12, 1.9], [510, -8, 2.0],
+     [80, 52, 1.5], [190, 56, 1.6], [305, 50, 1.5], [420, 58, 1.6], [530, 46, 1.4]]
+      .forEach(([x, y, k]) => { deck += `<use href="#cl" transform="translate(${x} ${y}) scale(${k})"/>`; });
+
+    // Starker Regen: viele lange, dicke Tropfen
+    let drops = '';
+    const rnd = seededRandom(7);
+    for (let i = 0; i < 120; i++) {
+      const x = rnd() * 590 - 10, y = 55 + rnd() * 160, len = 14 + rnd() * 16;
+      drops += `<line x1="${x.toFixed(1)}" y1="${y.toFixed(1)}" x2="${(x - len * 0.3).toFixed(1)}" y2="${(y + len).toFixed(1)}"/>`;
     }
 
     scene.innerHTML = `
@@ -305,58 +549,86 @@
           <stop offset="0" style="stop-color:var(--sky-t)"/><stop offset="1" style="stop-color:var(--sky-b)"/>
         </linearGradient>
         <radialGradient id="glow"><stop offset="0.55" stop-color="#fff" stop-opacity=".45"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+        <path id="cl" d="M0 80a26 26 0 0 1 12-48 36 36 0 0 1 68 3 24 24 0 0 1 4 45z"/>
       </defs>
       <rect width="570" height="270" fill="url(#sky)"/>
-      <!-- Nacht: Sterne und Mond -->
-      <g class="stars" data-g="night">${stars}</g>
-      <g data-g="night" transform="translate(470 74)">
-        <circle r="78" fill="url(#glow)"/><circle r="50" class="moonball"/>
-        <circle cx="-14" cy="-10" r="9" class="crater"/><circle cx="16" cy="14" r="6" class="crater"/><circle cx="10" cy="-24" r="4" class="crater"/>
-      </g>
-      <!-- Tag: Sonne -->
-      <g data-g="day" transform="translate(470 74)">
+      <!-- Nacht ohne dichte Wolken: Sterne und Mond (echte Mondphase, siehe drawSceneMoon) -->
+      <g class="stars" data-g="stars">${stars}</g>
+      <g data-g="moon" id="scene-moon" transform="translate(470 74)"></g>
+      <!-- Tag ohne dichte Wolken: Sonne -->
+      <g data-g="sun" transform="translate(470 74)">
         <circle r="38" class="sunball"/><g class="rays">${rays}</g>
       </g>
-      <!-- Wolken (angedeutet, bei Regen/hoher Feuchte deutlich) und Regen -->
-      <g class="clouds" data-g="clouds">
-        <path d="M60 120a26 26 0 0 1 12-48 36 36 0 0 1 68 3 24 24 0 0 1 4 45z"/>
-        <path d="M190 90a22 22 0 0 1 10-41 30 30 0 0 1 57 3 20 20 0 0 1 3 38z"/>
-        <path d="M330 138a24 24 0 0 1 11-45 33 33 0 0 1 62 3 22 22 0 0 1 3 42z"/>
+      <!-- Leicht bewölkt (Tag, Sonnenlicht > 50 W/m²): dünne weiße Wolken, eine davon vor der Sonne -->
+      <g class="light" data-g="light">
+        <use href="#cl" transform="translate(28 66) scale(0.85)"/>
+        <use href="#cl" transform="translate(168 30) scale(0.7)"/>
+        <use href="#cl" transform="translate(296 78) scale(0.8)"/>
+        <use href="#cl" transform="translate(424 56) scale(0.95)"/>
       </g>
-      <g class="rain" data-g="rain">${drops}</g>
-      <!-- Boden und Sonnenblume -->
+      <!-- Dichte Wolkendecke (bei Regen, Luftfeuchte > 85 %, UV-Index 0 am Tag) -->
+      <rect class="overcast" width="570" height="270"/>
+      <g class="dense" data-g="dense"><rect x="0" y="0" width="570" height="100"/>${deck}</g>
+      <!-- Boden und Sonnenblume (Wachstumsphase nach Datum) -->
       <path class="ground" d="M0 236 Q90 224 180 232 T360 230 T570 226 V270 H0Z"/>
-      <g transform="translate(272 232)" class="plant">
-        <path d="M0 0 C-2 -30 4 -60 0 -88" class="stem"/>
-        <path d="M0 -26 C-26 -30 -34 -50 -32 -62 C-10 -58 -2 -44 0 -26Z" class="leaf"/>
-        <path d="M1 -40 C24 -42 34 -58 32 -70 C12 -68 3 -56 1 -40Z" class="leaf"/>
-        <g transform="translate(0 -104)">${petals}<circle r="18" class="seed"/></g>
-      </g>`;
+      <g transform="translate(272 232)" class="plant" id="scene-plant"></g>
+      <!-- Starker Regen -->
+      <g class="rain" data-g="rain">${drops}</g>`;
+
+    const now = new Date();
+    drawSceneMoon(now);
+    drawPlant(now);
   }
 
   /**
    * Passt die Szene an die Messwerte an:
    *   Tag/Nacht : Helligkeit (lux) >= 30; sonst Sonnenlicht >= 1 W/m²; sonst Uhrzeit 7–18 Uhr
-   *   Regen     : Regen-Sensor "an" oder Regenrate > 0
-   *   Wolken    : bei Regen oder Luftfeuchte >= 85 % deutlich sichtbar
-   *   Schnee    : Außentemperatur <= 0 °C (sonst grüner Boden)
+   *   Regen     : Regenzähler hat sich erhöht (V.rain_rising, vom Server) oder Regen-Sensor "an"
+   *   Licht     : am Tag Verhältnis "gemessen / möglich bei klarem Himmel" (clearSkySunlight),
+   *               ersatzweise feste W/m²-Grenzen
+   *   Dicht     : Regen, Luftfeuchte > Grenzwert, Licht unter dem Dichte-Anteil oder UV-Index 0 (außer bei klarem Himmel)
+   *   Leicht    : kein dichter Himmel, Tag und Licht zwischen Dichte- und Klar-Anteil -> Sonne schwach sichtbar
+   *   Klar      : sonst
+   *   Schnee    : Außentemperatur <= 0 °C (sonst Gras)
    */
   function updateScene(V, now) {
     if (!scene) return;
     let isDay;
-    if (V.lux !== null && V.lux !== undefined && isFinite(+V.lux)) isDay = +V.lux >= 30;
-    else if (V.sunlight !== null && V.sunlight !== undefined) isDay = +V.sunlight >= 1;
+    if (numOrNull(V.lux) !== null) isDay = +V.lux >= 30;
+    else if (numOrNull(V.sunlight) !== null) isDay = +V.sunlight >= 1;
     else isDay = now.getHours() >= 7 && now.getHours() < 18;
 
-    const raining = V.rain_active === true || V.rain_active === 1 || (+V.rain_rate > 0);
-    const cloudy = raining || (V.humidity !== null && +V.humidity >= 85);
+    const uv = numOrNull(V.uv), humidity = numOrNull(V.humidity), temp = numOrNull(V.temp), sunlight = numOrNull(V.sunlight);
+    const raining = V.rain_rising === true || V.rain_active === true || V.rain_active === 1;
+    const humid = humidity !== null && humidity > SCENE_CFG.humidityLimit;
+
+    // Lichtverhältnisse am Tag: 'clear' | 'light' | 'dense' | null (unbekannt)
+    let lightLevel = null;
+    if (isDay && sunlight !== null) {
+      const possible = clearSkySunlight(now);
+      if (possible !== null) {
+        const share = sunlight / possible;                           // Anteil des möglichen Sonnenlichts
+        lightLevel = share >= SCENE_CFG.clearIndex ? 'clear' : share >= SCENE_CFG.denseIndex ? 'light' : 'dense';
+      } else if (numOrNull(SCENE_CFG.latitude) === null) {          // kein Standort: feste Grenzwerte
+        lightLevel = sunlight >= FALLBACK_CLEAR_FROM_WM2 ? 'clear' : sunlight >= FALLBACK_DENSE_BELOW_WM2 ? 'light' : 'dense';
+      }                                                              // Standort bekannt, Sonne aber sehr tief: unbekannt
+    }
+
+    // UV-Index 0 am Tag: die Sonne ist verdeckt - es sei denn, das Sonnenlicht zeigt einen klaren Himmel
+    const noSun = isDay && uv !== null && uv <= 0 && lightLevel !== 'clear';
+    const dense = raining || humid || noSun || lightLevel === 'dense';
+    const light = !dense && lightLevel === 'light';
 
     scene.dataset.day = isDay ? '1' : '0';
-    scene.dataset.snow = (V.temp !== null && isFinite(+V.temp) && +V.temp <= 0) ? '1' : '0';
+    scene.dataset.dense = dense ? '1' : '0';
+    scene.dataset.light = light ? '1' : '0';
     scene.dataset.rain = raining ? '1' : '0';
-    scene.dataset.cloud = cloudy ? '1' : '0';
+    scene.dataset.snow = (temp !== null && temp <= 0) ? '1' : '0';
+    scene.dataset.season = seasonOf(now);
+
+    const sky = raining ? 'Regen, dichte Wolken' : dense ? 'dichte Wolken' : light ? 'leicht bewölkt' : 'klar';
     scene.setAttribute('aria-label',
-      (isDay ? 'Tag' : 'Nacht') + (raining ? ', Regen' : cloudy ? ', bewölkt' : ', klar'));
+      `${isDay ? 'Tag' : 'Nacht'}, ${sky}. Sonnenblume: ${plantStageName(now)}`);
   }
 
   /* ===================================================================
@@ -375,7 +647,9 @@
     // Regen: Rate bevorzugt, sonst Gesamtmenge (Anzeige immer in mm)
     const rate = V.rain_rate, total = V.rain_total;
     const useTotal = (rate === null || rate === undefined) && total !== null && total !== undefined;
-    V.rain = useTotal ? total : (rate === undefined ? null : rate);
+    // Tagesmenge seit 0 Uhr (rain_today, vom Server aus Zähler + Zustandsdatei berechnet). Gibt es einen
+    // Zähler, aber noch keine Zustandsdatei, bleibt die Anzeige leer (der Zähler selbst wäre keine Tagesmenge).
+    V.rain = numOrNull(V.rain_today) !== null ? V.rain_today : (useTotal ? null : (rate === undefined ? null : rate));
 
     // Sonnenlicht: je nach gewählter Einheit W/m² oder lux (Name "sun" in der Kachel)
     V.sun = state.sunUnit === 'lux' ? V.lux : V.sunlight;
@@ -417,6 +691,11 @@
       const unit = isWind ? (state.windUnit === 'kmh' ? 'km/h' : 'm/s') : el.dataset.unit;
       setSeg(el, text, el.dataset.small === '1', unit, isWind);
     });
+
+    // Regen-Kachel: Fehlt die Menge, steht der Grund im Tooltip (und in der Statusleiste)
+    const rainTile = $('.p-rain');
+    const rainNote = state.last && state.last.meta ? state.last.meta.rain_note : null;
+    if (rainTile) rainTile.title = rainNote ? 'Regen: ' + rainNote : '';
 
     setCompassArrow(formatNumber(V.wind_dir, 0));
     updateScene(V, new Date());                              // Szene zeigt immer das Außenwetter
@@ -515,6 +794,7 @@
       const battery = (last.devices || []).map((x) => x.battery).filter((x) => x != null);
       if (battery.length) parts.push(`Batterie ${Math.min(...battery)} %`);
       if (c.dev.rssi != null) parts.push(`Signal ${c.dev.rssi} dBm`);
+      if (last.meta.rain_note) parts.push(`Regen: ${last.meta.rain_note}`);   // Grund, warum keine Regenmenge angezeigt wird
     }
     const word = c.title.toLowerCase().replace(/^./, (ch) => ch.toUpperCase());
     // Mit DOM-Knoten und textContent aufbauen (kein innerHTML): so kann kein Text als HTML gedeutet werden
@@ -651,7 +931,11 @@
 
     // Mondphase nur einmal pro Stunde neu zeichnen
     const moonKey = now.toDateString() + now.getHours();
-    if (moonKey !== state.moonKey) { state.moonKey = moonKey; drawMoon(now); }
+    if (moonKey !== state.moonKey) { state.moonKey = moonKey; drawMoon(now); drawSceneMoon(now); }
+
+    // Sonnenblume (Wachstumsphase) nur einmal pro Tag neu zeichnen
+    const plantKey = now.toDateString();
+    if (plantKey !== state.plantKey) { state.plantKey = plantKey; drawPlant(now); }
 
     renderStatus();                                       // Alter-Angaben laufen sekündlich mit
   }

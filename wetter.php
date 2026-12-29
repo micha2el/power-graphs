@@ -56,6 +56,12 @@ const DEFAULT_DB = [
     'tbl_outdoor' => 'outdoor_weather', 'tbl_indoor' => 'indoor_weather',
     'tbl_outdoor_daily' => 'outdoor_weather_daily', 'tbl_indoor_daily' => 'indoor_weather_daily',
 ];
+const DEFAULT_RAIN = [
+    'state_dir' => __DIR__ . '/daten', 'state_file' => 'rain_state.json', 'rising_minutes' => 15, 'midnight_gap_minutes' => 15,
+];
+const DEFAULT_SCENE = [
+    'humidity_limit' => 90, 'latitude' => 51.0, 'longitude' => 10.0, 'clear_index' => 0.70, 'dense_index' => 0.35,
+];
 const DEFAULT_CHARTS = [
     'daily_hours' => 24, 'weekly_days' => 7, 'monthly_days' => 28, 'max_points' => 1500, 'refresh_seconds' => 60, 'cache_seconds' => 30,
 ];
@@ -86,6 +92,8 @@ function load_config(): array
 
     $cfg['db']     = array_replace(DEFAULT_DB,     is_array($cfg['db'] ?? null)     ? $cfg['db']     : []);
     $cfg['charts'] = array_replace(DEFAULT_CHARTS, is_array($cfg['charts'] ?? null) ? $cfg['charts'] : []);
+    $cfg['rain']   = array_replace(DEFAULT_RAIN,   is_array($cfg['rain'] ?? null)   ? $cfg['rain']   : []);
+    $cfg['scene']  = array_replace(DEFAULT_SCENE,  is_array($cfg['scene'] ?? null)  ? $cfg['scene']  : []);
     $cfg['timezone'] = (string)($cfg['timezone'] ?? 'Europe/Berlin');
 
     $db = $cfg['db']; $ch = $cfg['charts'];
@@ -102,6 +110,25 @@ function load_config(): array
     foreach ($ranges as $k => [$min, $max]) {
         if (!is_numeric($ch[$k]) || $ch[$k] < $min || $ch[$k] > $max)           config_error("charts.$k muss zwischen $min und $max liegen");
         $cfg['charts'][$k] = (int)$ch[$k];
+    }
+    $sc = $cfg['scene'];
+    if (!is_numeric($sc['humidity_limit']) || $sc['humidity_limit'] < 50 || $sc['humidity_limit'] > 100) config_error('scene.humidity_limit muss zwischen 50 und 100 liegen');
+    $hasLoc = $sc['latitude'] !== null && $sc['longitude'] !== null;
+    if ($hasLoc && (!is_numeric($sc['latitude']) || abs((float)$sc['latitude']) > 90 || !is_numeric($sc['longitude']) || abs((float)$sc['longitude']) > 180)) {
+        config_error('scene.latitude/longitude ungültig (Breite -90..90, Länge -180..180, oder beide null)');
+    }
+    if (!is_numeric($sc['clear_index']) || !is_numeric($sc['dense_index']) || $sc['dense_index'] < 0.05 || $sc['clear_index'] > 1.0 || $sc['dense_index'] >= $sc['clear_index']) {
+        config_error('scene.clear_index/dense_index ungültig (0,05 <= dense_index < clear_index <= 1)');
+    }
+    $cfg['scene'] = ['humidity_limit' => (float)$sc['humidity_limit'],
+                     'latitude' => $hasLoc ? (float)$sc['latitude'] : null, 'longitude' => $hasLoc ? (float)$sc['longitude'] : null,
+                     'clear_index' => (float)$sc['clear_index'], 'dense_index' => (float)$sc['dense_index']];
+    $rn = $cfg['rain'];
+    if (!is_string($rn['state_dir']) || $rn['state_dir'] === '' || str_contains($rn['state_dir'], "\0")) config_error('rain.state_dir ungültig');
+    if (!is_string($rn['state_file']) || !preg_match('/^[A-Za-z0-9._-]{1,80}$/', $rn['state_file']))      config_error('rain.state_file ungültig (nur Dateiname, keine Pfade)');
+    foreach (['rising_minutes' => [1, 240], 'midnight_gap_minutes' => [1, 180]] as $k => [$min, $max]) {
+        if (!is_numeric($rn[$k]) || $rn[$k] < $min || $rn[$k] > $max)                                     config_error("rain.$k muss zwischen $min und $max liegen");
+        $cfg['rain'][$k] = (int)$rn[$k];
     }
     date_default_timezone_set($cfg['timezone']);
     return $cfg;
@@ -489,6 +516,119 @@ function read_indoor(array $cfg): ?array
     ];
 }
 
+/* ---------------------------------------------------------------------
+ *  Regen: Tagesmenge aus dem aufsummierenden Sensor
+ *
+ *  Der Sensor meldet einen Zähler, der nur steigt. Die Zustandsdatei (JSON) wird von wetter_db.sh
+ *  geschrieben; DAS DASHBOARD LIEST SIE NUR (es schreibt nie dorthin). Inhalt:
+ *    baseline          Zählerstand von 0 Uhr (einziges Pflichtfeld)
+ *    date              Tag, zu dem baseline gehört (YYYY-MM-DD); fehlt es, gilt baseline für heute
+ *    carry             Menge, die vor einem Zurücksetzen des Sensors schon an diesem Tag gefallen war (sonst 0)
+ *    last_total/last_ts  zuletzt gelesener Zählerstand und Zeitpunkt (Unix-Zeit)
+ *    last_increase_ts  Zeitpunkt des letzten Anstiegs (-> "es regnet")
+ *  Tagesmenge = carry + (aktueller Zählerstand - baseline).
+ *
+ *  Fehlende Felder werden ergänzt, die Datei darf also auch von Hand angelegt werden, z. B.
+ *  {"baseline": 263}. Liegt "date" vor heute (das Skript hat noch nicht neu geschrieben), rechnet das
+ *  Dashboard den Tageswechsel nur im Speicher durch: Als Mitternachtsstand gilt der letzte Wert kurz vor
+ *  0 Uhr (höchstens 'midnight_gap_minutes' davor), sonst der aktuelle Zählerstand.
+ *  Dieselbe Rechenregel steckt in wetter_db.sh.
+ * ------------------------------------------------------------------- */
+
+/** Ein Rechenschritt (reine Funktion): Zustand + Zählerstand -> neuer Zustand (wird nur berechnet, nicht gespeichert). */
+function rain_state_step(?array $st, float $total, int $now, int $gapSec): array
+{
+    $today = date('Y-m-d', $now);
+    if ($st === null) {
+        return ['date' => $today, 'baseline' => $total, 'carry' => 0.0,
+                'last_total' => $total, 'last_ts' => $now, 'last_increase_ts' => null];
+    }
+    if ($st['date'] !== $today) {                                   // neuer Tag
+        $midnight = (new DateTimeImmutable('@' . $now))->setTimezone(new DateTimeZone(date_default_timezone_get()))
+                        ->setTime(0, 0, 0)->getTimestamp();
+        $recent = $st['last_ts'] >= $midnight - $gapSec && $st['last_ts'] < $midnight;
+        $st['baseline'] = $recent ? $st['last_total'] : $total;
+        $st['carry']    = 0.0;
+        $st['date']     = $today;
+    }
+    if ($total < $st['last_total'] - 0.0001) {                      // Sensor wurde zurückgesetzt
+        $st['carry']   += max(0.0, $st['last_total'] - $st['baseline']);
+        $st['baseline'] = 0.0;
+    }
+    // Ein Anstieg zählt nur als "es regnet gerade", wenn der vorige Wert höchstens 30 Minuten alt ist
+    // (nach einer langen Pause ist der aufgelaufene Anstieg keine Aussage über jetzt)
+    if ($total > $st['last_total'] + 0.0001 && $now - $st['last_ts'] <= 1800) $st['last_increase_ts'] = $now;
+    $st['last_total'] = $total;
+    $st['last_ts']    = $now;
+    return $st;
+}
+
+/**
+ * Liest die Zustandsdatei (nur lesend). Nur "baseline" ist Pflicht, alles andere wird ergänzt.
+ * Rückgabe null, wenn die Datei fehlt, nicht lesbar ist oder keine Zahl "baseline" enthält.
+ * $why bekommt dann einen kurzen Grund (ohne Pfade), der im Dashboard angezeigt wird.
+ */
+function rain_state_read(string $file, string $today, ?string &$why = null): ?array
+{
+    $why = null;
+    $dir = dirname($file);
+    if (!is_dir($dir))                       { $why = 'Verzeichnis der Zustandsdatei nicht gefunden'; return null; }
+    if (!is_executable($dir))                { $why = 'Verzeichnis der Zustandsdatei nicht lesbar (Rechte für den Webserver)'; return null; }
+    if (!file_exists($file))                 { $why = 'Zustandsdatei nicht gefunden (wird von wetter_db.sh angelegt)'; return null; }
+    if (!is_readable($file))                 { $why = 'Zustandsdatei nicht lesbar (Rechte für den Webserver)'; return null; }
+    $raw = @file_get_contents($file, false, null, 0, 65536);
+    $d   = $raw === false ? null : json_decode($raw, true, 8);
+    if (!is_array($d) || !isset($d['baseline']) || !is_numeric($d['baseline'])) {
+        $why = 'Zustandsdatei ungültig (Feld "baseline" fehlt)';
+        return null;
+    }
+    $baseline = (float)$d['baseline'];
+    return [
+        'date'             => (is_string($d['date'] ?? null) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $d['date'])) ? $d['date'] : $today,
+        'baseline'         => $baseline,
+        'carry'            => is_numeric($d['carry'] ?? null) ? (float)$d['carry'] : 0.0,
+        'last_total'       => is_numeric($d['last_total'] ?? null) ? (float)$d['last_total'] : $baseline,
+        'last_ts'          => is_numeric($d['last_ts'] ?? null) ? (int)$d['last_ts'] : 0,
+        'last_increase_ts' => is_numeric($d['last_increase_ts'] ?? null) ? (int)$d['last_increase_ts'] : null,
+    ];
+}
+
+/** Meldet einen Fehler höchstens einmal pro Stunde ins Log (sonst würde jeder Abruf das Log füllen). */
+function log_throttled(string $key, string $message, int $seconds = 3600): void
+{
+    $marker = sys_get_temp_dir() . '/wetter-dashboard-log-' . md5($key);
+    if (is_file($marker) && time() - (int)@filemtime($marker) < $seconds) return;
+    @touch($marker);
+    error_log('[wetter-dashboard] ' . $message);
+}
+
+/**
+ * Tagesmenge und "es regnet" aus dem aktuellen Zählerstand und der Zustandsdatei (nur lesend).
+ * Rückgabe: ['today' => Tagesmenge in mm oder null, 'rising' => Zähler kürzlich gestiegen,
+ *            'note' => Grund, warum keine Menge angezeigt werden kann (sonst null)]
+ */
+function rain_daily(array $cfg, ?float $total): array
+{
+    if ($total === null) {
+        return ['today' => null, 'rising' => false, 'note' => 'kein Zählerstand vom Regensensor (OBJ-ID 95 nicht gefunden)'];
+    }
+
+    $rc   = $cfg['rain'];
+    $file = rtrim((string)$rc['state_dir'], '/\\') . '/' . $rc['state_file'];
+    $now  = time();
+
+    $old = rain_state_read($file, date('Y-m-d', $now), $why);
+    if ($old === null) {
+        log_throttled('rain-state-read', 'Regen-Zustandsdatei: ' . $why . ' – ' . $file);
+        return ['today' => null, 'rising' => false, 'note' => $why];
+    }
+
+    $new    = rain_state_step($old, $total, $now, (int)$rc['midnight_gap_minutes'] * 60);   // nur im Speicher
+    $today  = round(max(0.0, $new['carry'] + max(0.0, $total - $new['baseline'])), 2);
+    $rising = $new['last_increase_ts'] !== null && $now - $new['last_increase_ts'] <= (int)$rc['rising_minutes'] * 60;
+    return ['today' => $today, 'rising' => $rising, 'note' => null];
+}
+
 /**
  * Baut die JSON-Antwort für den Browser:
  *   values   die Messwerte je Kachel (null = nicht vorhanden)
@@ -544,6 +684,11 @@ function build_payload(array $cfg): array
     }
     if ($v['battery'] === null && $devices) $v['battery'] = $devices[0]['battery'];
 
+    // Regen: Zähler -> Tagesmenge seit 0 Uhr (Zustandsdatei, nur lesend); "es regnet" = Zähler kürzlich gestiegen oder Regen-Sensor "an"
+    $rain = rain_daily($cfg, is_numeric($v['rain_total']) ? (float)$v['rain_total'] : null);
+    $v['rain_today']  = $rain['today'];
+    $v['rain_rising'] = $rain['rising'] || $v['rain_active'] === true || (is_numeric($v['rain_active']) && $v['rain_active'] > 0);
+
     // 4c. Fehlende Werte berechnen, falls möglich
     $derived = [];
     if ($v['dew_point'] === null && ($d = dew_point($v['temp'], $v['humidity'])) !== null) {
@@ -583,6 +728,7 @@ function build_payload(array $cfg): array
             'loaded'      => count($components),
             'total'       => $total,
             'sensors'     => count($sensors),
+            'rain_note'   => $rain['note'],                       // Grund, falls die Regenmenge fehlt
         ],
     ];
 }
@@ -672,7 +818,8 @@ function refresh_ages(array $p): array
  *    "week"  (Wöchentlich)  letzte N Tage (weekly_days)    aus outdoor_weather / indoor_weather
  *    "month" (Monatlich)    letzte N Tage (monthly_days)   aus outdoor_weather_daily / indoor_weather_daily
  *                           (Regen steht nicht in der Tageswerte-Tabelle und wird deshalb je Tag
- *                            als Maximum von outdoor_weather.rain berechnet)
+ *                            als Maximum von outdoor_weather.rain berechnet. wetter_db.sh speichert dort die
+ *                            Tagesmenge seit 0 Uhr, das Maximum je Tag ist also die Menge des ganzen Tages.)
  *  "day" und "week" liefern Messreihen (viele Zeitpunkte), "month" liefert einen Platz je Tag.
  *  Die Antwort ist spaltenweise aufgebaut: {"t": [Zeitpunkte], "cols": {"temp": [Werte], …}}.
  *  Zeitpunkte sind lokale Uhrzeiten ohne Zeitzonenangabe, genau so, wie sie gespeichert wurden.
@@ -1025,6 +1172,13 @@ $js = [
     'api'        => '?api=1',
     'staleAfter' => (int)$CONFIG['stale_after'],
     'deviceId'   => (int)$CONFIG['device_id'],
+    'scene'      => [                                   // Wetterszene (siehe config_wetter.php, Abschnitt 'scene')
+        'humidityLimit' => $CONFIG['scene']['humidity_limit'],
+        'latitude'      => $CONFIG['scene']['latitude'],
+        'longitude'     => $CONFIG['scene']['longitude'],
+        'clearIndex'    => $CONFIG['scene']['clear_index'],
+        'denseIndex'    => $CONFIG['scene']['dense_index'],
+    ],
 ];
 ?><!DOCTYPE html>
 <html lang="de"<?= $theme ? ' data-theme="' . $theme . '"' : '' ?>>
@@ -1050,6 +1204,7 @@ $js = [
            data-ph    Platzhalter, solange kein Wert vorliegt
            data-wind  Wert in m/s, wird bei Bedarf in km/h umgerechnet
            data-num="sun"  Sonnenlicht: W/m² oder lux (Umschalter per Klick)
+           data-num="rain" Regen: Tagesmenge seit 0 Uhr (rain_today), sonst Rate/Zähler
            data-dec-in Nachkommastellen in der Innenansicht (falls abweichend)
   - .unit  Einheit als Text neben der Zahl
   - [data-scope]  Text "AUSSEN"; wechselt per Klick auf die Kachel "Verbindung" zu "INNEN"
@@ -1118,7 +1273,7 @@ $js = [
   <!-- ============ Zeile 3: Regen | Wetterszene | Luftdruck ============ -->
   <div class="row r3">
     <section class="p p-rain">
-      <span class="hd l">REGEN</span>
+      <span class="hd l">REGEN HEUTE</span>
       <div class="num c-cyan" id="rain-num" data-num="rain" data-dec="1" data-ph="-.-" style="--r:19%;--t:28%;--h:54%"></div>
       <span class="unit c-cyan" id="rain-unit" style="right:3%;bottom:15.5%;--s:calc(1.9 * var(--u));line-height:.95;text-align:right">mm</span>
     </section>

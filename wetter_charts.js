@@ -13,7 +13,7 @@
  *    2. Zustand
  *    3. Definition der Diagramme
  *    4. Oberfläche aufbauen (Abschnitte, Kacheln)
- *    5. Datenreihen und Diagramm-Einstellungen
+ *    5. Datenreihen und Diagramm-Einstellungen (Linien; Regen als Balken je Tag)
  *    6. Zeichnen
  *    7. Datenabruf per XHR
  *    8. Bedienung (Zeitraum, Design)
@@ -100,6 +100,8 @@
    *           gestrichelt mit Fläche dazwischen, oder { lines: [...] } -> mehrere einzelne Linien
    *    zero: Achse beginnt bei 0     max: feste Obergrenze der Achse
    *    group: false = ohne Tausenderpunkt (z. B. Luftdruck 1013 statt 1.013)
+   *    bars:  true = Balkendiagramm mit einem Balken je Tag (Tagesmenge) bei Wöchentlich/Monatlich;
+   *           bei Täglich bleibt es eine Linie (Verlauf der Menge seit 0 Uhr)
    * =================================================================== */
   const SECTIONS = [
     {
@@ -123,9 +125,9 @@
         { id: 'o-press', title: 'Luftdruck', unit: 'hPa', dec: 1, color: 'press', group: false,
           raw: [{ key: 'pressure', label: 'Luftdruck' }],
           daily: { avg: 'pressure_avg', min: 'pressure_min', max: 'pressure_max' } },
-        { id: 'o-rain', title: 'Regen', unit: 'mm', dec: 1, color: 'rain', zero: true,
+        { id: 'o-rain', title: 'Regen (Tagesmenge)', unit: 'mm', dec: 1, color: 'rain', zero: true, bars: true,
           raw: [{ key: 'rain', label: 'Regen' }],
-          daily: { lines: [{ key: 'rain_max', label: 'Regen (Tagesmaximum)' }] } },
+          daily: { lines: [{ key: 'rain_max', label: 'Regen (Tagesmenge)' }] } },
       ],
     },
     {
@@ -354,6 +356,81 @@
     };
   }
 
+  /* ---------- Balkendiagramm (Regen: Tagesmenge) ---------- */
+
+  /** Alle Tage (YYYY-MM-DD) von "from" bis "to" einschließlich, jeweils lokaler Kalendertag. */
+  function dayRange(from, to) {
+    const out = [];
+    const d = parseDay(from.slice(0, 10)), end = parseDay(to.slice(0, 10));
+    for (let i = 0; i < 400 && d <= end; i++) {
+      out.push(`${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`);
+      d.setDate(d.getDate() + 1);
+    }
+    return out;
+  }
+
+  /**
+   * Tagesmengen für das Balkendiagramm.
+   *   Monatlich:               fertige Tageswerte (rain_max = Tagesmaximum der Menge seit 0 Uhr)
+   *   Täglich / Wöchentlich:   aus der Messreihe: je Kalendertag der höchste Wert
+   *                            (die Menge "seit 0 Uhr" steigt über den Tag, ihr Maximum ist die Tagesmenge)
+   */
+  function dailyAmounts(def, src, range, data) {
+    if (range === 'month') {
+      const spec = lineSpecs(def, range)[0];
+      return { days: src.t, values: (src.cols[spec.key] || []).map((v) => v ?? null) };
+    }
+    const key = lineSpecs(def, range)[0].key, values = src.cols[key] || [], maxima = {};
+    src.t.forEach((t, i) => {
+      const v = values[i];
+      if (v === null || v === undefined) return;
+      const day = t.slice(0, 10);
+      if (maxima[day] === undefined || v > maxima[day]) maxima[day] = v;
+    });
+    const days = dayRange(data.from, data.to);
+    return { days, values: days.map((d) => (maxima[d] === undefined ? null : maxima[d])) };
+  }
+
+  /** Chart.js-Konfiguration für ein Balkendiagramm mit einem Balken je Tag. */
+  function buildBarConfig(def, src, range, data) {
+    const color = cssVar('--ch-' + def.color) || '#4dabf7';
+    const text = cssVar('--ch-text') || '#888';
+    const grid = cssVar('--ch-grid') || 'rgba(128,128,128,.2)';
+    const { days, values } = dailyAmounts(def, src, range, data);
+    const labels = days.map((t) => {
+      const d = parseDay(t);
+      return [WEEKDAYS[d.getDay()], `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.`];      // zweizeilig
+    });
+    return {
+      type: 'bar',
+      data: { labels, datasets: [{
+        label: 'Regen', data: values, backgroundColor: withAlpha(color, 0.6), borderColor: color,
+        borderWidth: 1.5, borderRadius: 3, maxBarThickness: 44,
+      }] },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { type: 'category', grid: { display: false }, ticks: { color: text, maxRotation: 0, autoSkip: true, maxTicksLimit: 14 } },
+          y: { beginAtZero: true, grid: { color: grid },
+               ticks: { color: text, callback: (v) => fmtNumber(v, Number.isInteger(v) ? 0 : def.dec) } },
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: {
+            title: (items) => {
+              if (!items.length) return '';
+              const d = parseDay(days[items[0].dataIndex]);
+              return `${WEEKDAYS[d.getDay()]}, ${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()}`;
+            },
+            label: (item) => (item.parsed.y === null || item.parsed.y === undefined
+              ? 'Tagesmenge: –' : `Tagesmenge: ${fmtNumber(item.parsed.y, def.dec)} ${def.unit}`),
+          } },
+        },
+      },
+    };
+  }
+
   /* ===================================================================
    *  6. ZEICHNEN
    * =================================================================== */
@@ -392,7 +469,9 @@
         }
         card.canvas.hidden = false;
         card.empty.hidden = true;
-        state.charts.push(new Chart(card.canvas, buildConfig(def, src, state.range, data)));
+        // Balken je Tag nur bei Wöchentlich/Monatlich; bei Täglich der Verlauf der Regenmenge über den Tag (Linie)
+        const config = (def.bars && state.range !== 'day') ? buildBarConfig(def, src, state.range, data) : buildConfig(def, src, state.range, data);
+        state.charts.push(new Chart(card.canvas, config));
       });
     });
     renderInfo();
